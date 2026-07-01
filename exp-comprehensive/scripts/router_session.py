@@ -90,7 +90,7 @@ def collect_routers(package, expected_pid):
             print(f"{role} 接口已回读，地址与工程一致。", flush=True)
 
         print("正在等待 RIPv2 学到远端路由。", flush=True)
-        pending = set(ROUTERS)
+        pending = list(ROUTERS)
         deadline = time.monotonic() + 100
         while pending and time.monotonic() < deadline:
             for role in tuple(pending):
@@ -100,13 +100,13 @@ def collect_routers(package, expected_pid):
                 observed = lab.observed_rip_routes(result, role)
                 expected = lab.RIP_ROUTES[role]
                 state[role] = {"rip_routes": observed, "expected": expected}
+                save_json(package / "router-results.json", state)
                 if observed == expected:
                     pending.remove(role)
                     print(f"{role} RIP 下一跳已核对。", flush=True)
             if pending:
                 time.sleep(3)
 
-    save_json(package / "router-results.json", state)
     if pending:
         raise RuntimeError("RIP 尚未核对通过：" + "、".join(sorted(pending)))
     return state
