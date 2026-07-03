@@ -87,8 +87,7 @@ def collect_live(args, project):
     figures.mkdir(parents=True, exist_ok=True)
     print(f"本轮记录 {package}\n截图 {figures}", flush=True)
     if args.action == "save-routers":
-        router_session.persist_routers(package, pid)
-        return 0
+        return 0 if router_session.persist_routers(package, pid) else 1
     record_photo(pid, native, frame.hwnd, figures / "topology.png", package)
     if args.action in ("run", "routers"):
         router_session.collect_routers(package, pid)

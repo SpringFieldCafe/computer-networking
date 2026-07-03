@@ -150,3 +150,4 @@ def persist_routers(package, pid):
             ))
             save_json(state_file, state)
             print(f"{role} 启动配置回读：" + ("通过" if state[role]["saved"] else "待核对"), flush=True)
+    return all(state[role]["saved"] for role in ROUTERS)
