@@ -51,6 +51,13 @@ def verified_pings(package):
         if (snapshot.get("status") != "completed" or snapshot.get("boundary_verified") is not True
                 or snapshot.get("command") != f"ping {target} -c 4 -w 1000" or not raw):
             continue
+        before, after = snapshot.get("before_text"), snapshot.get("after_text")
+        if (not isinstance(before, str) or not isinstance(after, str) or not after.startswith(before)
+                or raw != after[len(before):]):
+            continue
+        transcript = f"=== BEFORE (原文) ===\n{before}\n=== AFTER (原文) ===\n{after}"
+        if raw_file.read_bytes() != transcript.encode("utf-8"):
+            continue
         result = parse_station_ping(raw, target, expected)
         if result["target_verified"] and not result["unknown"]:
             verified[target] = result
