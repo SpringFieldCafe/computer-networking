@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 import comprehensive_lab as lab
-from station_session import compare_download, parse_station_ping
+from station_session import compare_download, confirmed_http_response, parse_station_ping
 
 
 def read_json(path, empty):
@@ -83,7 +83,7 @@ def summarize(project, package):
     )):
         pending.append("WWW 地址、端口与测试文件回读")
     try:
-        http = compare_download(project, read_json(package / "http-result.json", {}))
+        http = compare_download(project, confirmed_http_response(package))
     except (OSError, ValueError) as exc:
         http = {}
         pending.append(str(exc))

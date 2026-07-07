@@ -99,6 +99,9 @@ def find_http_client(project, pid):
     return native, windows, dialog
 
 
+HTTP_STATUS = re.compile(r"(?m)^[ \t]*HTTP/\d(?:\.\d)?[ \t]+(\d{3})\b")
+
+
 def http_url():
     return f"http://{lab.DOMAIN}/{lab.HTTP_FILE}"
 
@@ -121,7 +124,7 @@ def http_client(project, pid, package, figures):
     deadline = time.monotonic() + 40
     while time.monotonic() < deadline:
         current = native.text(output.hwnd)
-        if current != before and (response := re.search(r"HTTP/\d(?:\.\d)? (\d{3})\b", current)):
+        if current != before and (response := HTTP_STATUS.search(current)):
             status = int(response[1])
             (package / "client2-http-response.txt").write_text(url + "\n" + current + "\n", encoding="utf-8")
             break
@@ -133,6 +136,24 @@ def http_client(project, pid, package, figures):
         raise RuntimeError(f"Client2 尚未取得 HTTP 200，已记录状态 {status}。")
     record_photo(pid, native, field.parent, figures / "http.png", package)
     print(f"Client2 已收到 HTTP 200。请用保存窗口把文件保存到 {download}。", flush=True)
+
+
+def confirmed_http_response(package):
+    evidence = package / "http-result.json"
+    if not evidence.is_file():
+        raise ValueError("当前批次缺少 Client2 的 HTTP 记录。")
+    response = json.loads(evidence.read_text(encoding="utf-8-sig"))
+    if (not isinstance(response, dict) or response.get("url") != http_url()
+            or response.get("http_200") is not True or response.get("http_status", 200) != 200):
+        raise ValueError("当前批次缺少本次 HTTP 200 回读。")
+    transcript = package / "client2-http-response.txt"
+    if not transcript.is_file():
+        raise ValueError("Client2 的 HTTP 响应原文缺失。")
+    url, _, raw = transcript.read_text(encoding="utf-8-sig").partition("\n")
+    status = HTTP_STATUS.search(raw)
+    if url != response["url"] or status is None or status[1] != "200":
+        raise ValueError("Client2 的 HTTP 响应原文与本批次的 200 记录不一致。")
+    return response
 
 
 def compare_download(project, response):
@@ -153,8 +174,7 @@ def compare_download(project, response):
 
 def finish_download(project, package):
     evidence = package / "http-result.json"
-    response = json.loads(evidence.read_text(encoding="utf-8"))
-    result = compare_download(project, response)
+    result = compare_download(project, confirmed_http_response(package))
     save_json(evidence, result)
     print(f"Client2 下载已核对：{result['file']}，{result['bytes']} 字节。", flush=True)
     return result
