@@ -107,14 +107,15 @@ def http_url():
 
 
 def http_client(project, pid, package, figures):
+    download = project.parent / "downloads" / lab.HTTP_FILE
+    if download.exists():
+        finish_download(project, package)
+        return
     native, windows, _ = find_http_client(project, pid)
     field = server_session.control(windows, "Edit", 4000)
     output = server_session.control(windows, "Edit", 4003, field.parent)
     button = server_session.control(windows, "Button", 4001, field.parent)
-    download = project.parent / "downloads" / lab.HTTP_FILE
     source = project.parent / "www" / lab.HTTP_FILE
-    if download.exists():
-        raise RuntimeError(f"本轮已有下载文件，请先核对 {download}。")
     digest = sha256(source.read_bytes()).hexdigest()
     url = http_url()
     native.set_text(field, url)
