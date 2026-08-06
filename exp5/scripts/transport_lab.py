@@ -205,6 +205,7 @@ def show_plan(project):
     print(f"WWW 文件根目录  {project.parent / 'www'}")
     print(f"FTP 文件根目录  {project.parent / 'ftp'}")
     print(f"客户机保存目录  {project.parent / 'downloads'}")
+    print(f"现场截图保存目录  {figure_directory(project.parent)}")
 
 
 def main():
