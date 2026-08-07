@@ -113,6 +113,16 @@ def telnet_table(packets, selected_stream=None):
                              for n, (phase, row) in enumerate(examples, 1)]
 
 
+def telnet_evidence(packets, selected_stream=None):
+    stream, rows = telnet_table(packets, selected_stream)
+    data = rows[3:]
+    missing = [] if len(data) == 7 else ["Telnet 握手后的 7 个包"]
+    if not any((integer(row["TCP负载字节数"]) or 0) > 0 for row in data):
+        missing.append("Telnet 的 TCP 数据负载")
+    return {"tcp_stream": stream, "data_stage_rows": len(data),
+            "complete": not missing, "missing": missing}, rows
+
+
 def application_evidence(packets):
     observations = []
     clients = {APP_IP["Client"], APP_IP["PC1"]}
@@ -201,9 +211,9 @@ def main():
         output = LOCAL / "analysis" / f"{args.mode}-{stamp}"
         if args.mode == "telnet":
             packets = export_rows(binary, args.captures[0], {field: field for field in TELNET_FIELDS}, args.absolute)
-            stream, rows = telnet_table(packets, args.stream)
-            summary = {"input": args.captures[0].name, "tcp_stream": stream,
-                       "sequence_numbers": "absolute" if args.absolute else "relative", "data_stage_rows": len(rows) - 3}
+            summary, rows = telnet_evidence(packets, args.stream)
+            summary.update(input=args.captures[0].name,
+                           sequence_numbers="absolute" if args.absolute else "relative")
             output.mkdir(parents=True)
             write_csv(output / "telnet-tcp.csv", rows, list(rows[0]))
             print(f"TCP 三次握手齐全，已提取 {len(rows) - 3}/7 个数据阶段包。")
