@@ -127,23 +127,29 @@ def application_evidence(packets):
     observations = []
     clients = {APP_IP["Client"], APP_IP["PC1"]}
     domains = {DOMAIN: APP_IP["WWW"], FTP_DOMAIN: APP_IP["FTP"]}
-    dns_answers = set()
+    pending_dns = {}
+    dns_pairs = []
     http_requests = defaultdict(deque)
     ftp_downloads = set()
     http_ok = ftp_ok = False
 
     for row in packets:
-        src, dst = row["ip.src"], row["ip.dst"]
+        src, dst, frame = row["ip.src"], row["ip.dst"], row["frame.number"]
         label = ""
         name = row["dns.qry.name"].lower().rstrip(".")
-        if name in domains:
+        transaction = row["dns.id"]
+        if name in domains and transaction:
             response = integer(row["dns.flags.response"])
-            if response == 0 and src in clients and dst == APP_IP["DNS"] and row["udp.dstport"] == "53":
+            if (response == 0 and src in clients and dst == APP_IP["DNS"]
+                    and row["udp.dstport"] == "53" and row["udp.srcport"]):
+                pending_dns[(name, transaction, src, row["udp.srcport"])] = frame
                 label = "DNS 查询"
             if response == 1 and src == APP_IP["DNS"] and dst in clients and row["udp.srcport"] == "53":
                 label = "DNS 响应"
-                if domains[name] in row["dns.answer"].split("|"):
-                    dns_answers.add(name)
+                query = pending_dns.pop((name, transaction, dst, row["udp.dstport"]), None)
+                if query is not None and domains[name] in row["dns.answer"].split("|"):
+                    dns_pairs.append({"domain": name, "address": domains[name], "client": dst,
+                                      "query_frame": query, "response_frame": frame})
 
         stream = integer(row["tcp.stream"])
         http_side = direction(row, APP_IP["Client"], APP_IP["WWW"], "80")
@@ -182,7 +188,7 @@ def application_evidence(packets):
             observation["ftp.request.command"] = "RETR" if label == "FTP RETR" else ""
             observations.append(observation)
 
-    return {"dns_answers": sorted(dns_answers), "http_get_200": http_ok, "ftp_retr_226": ftp_ok}, observations
+    return {"dns_answers": sorted({pair["domain"] for pair in dns_pairs}), "dns_pairs": dns_pairs, "http_get_200": http_ok, "ftp_retr_226": ftp_ok}, observations
 
 
 def write_csv(path, rows, fields):
