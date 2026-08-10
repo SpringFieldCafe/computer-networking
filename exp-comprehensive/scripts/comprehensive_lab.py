@@ -53,6 +53,10 @@ ROUTER_LABELS = (
 )
 PING_TARGETS = (ENDPOINTS["Client2"][0], ENDPOINTS["Client3"][0], DOMAIN)
 R1_REMOTE_PREFIXES = ("192.168.3.0/24", "192.168.4.0/24")
+RIP_ROUTES = {
+    "R1": dict.fromkeys(R1_REMOTE_PREFIXES, ROUTER_IPS["R2"][ETH0]),
+    "R2": {str(IPv4Interface(ENDPOINTS["Client1"][0] + "/24").network): ROUTER_IPS["R1"][ETH1]},
+}
 
 
 def parameters(name, mac):
@@ -164,10 +168,19 @@ def prepare():
     return project
 
 
+def observed_rip_routes(table, router):
+    return {
+        prefix: hop for prefix, hop in RIP_ROUTES[router].items()
+        if re.search(
+            rf"(?im)^\s*{re.escape(prefix)}[ \t]+RIP[ \t]+\d+[ \t]+\d+[ \t]+\S+[ \t]+{re.escape(hop)}[ \t]+",
+            table,
+        )
+    }
+
+
 def missing_rip_routes(table):
-    hop = re.escape(ROUTER_IPS["R2"][ETH0])
-    return [prefix for prefix in R1_REMOTE_PREFIXES if not re.search(
-        rf"(?im)^\s*{re.escape(prefix)}[ \t]+RIP[ \t]+\d+[ \t]+\d+[ \t]+\S+[ \t]+{hop}[ \t]+", table)]
+    observed = observed_rip_routes(table, "R1")
+    return [prefix for prefix in R1_REMOTE_PREFIXES if prefix not in observed]
 
 
 def collect_r1(project):
