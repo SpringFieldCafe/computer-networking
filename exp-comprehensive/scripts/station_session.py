@@ -167,8 +167,12 @@ def compare_download(project, response):
         raise ValueError("当前批次缺少本次 HTTP 200 回读。")
     expected = sha256(source.read_bytes()).hexdigest()
     received = sha256(download.read_bytes()).hexdigest()
-    if response.get("expected_sha256", expected) != expected or received != expected:
+    if received != expected:
         raise ValueError("Client2 下载与本轮服务端文件的 SHA-256 不一致。")
+    # 早期批次只在下载核对完成后保存 sha256。
+    for key in ("expected_sha256", "sha256"):
+        if key in response and response[key] != received:
+            raise ValueError("Client2 下载与本批次归档的 SHA-256 不一致。")
     return {**response, "file": download.name, "bytes": download.stat().st_size,
             "sha256": received, "verified": True}
 
