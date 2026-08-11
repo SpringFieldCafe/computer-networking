@@ -183,6 +183,20 @@ def missing_rip_routes(table):
     return [prefix for prefix in R1_REMOTE_PREFIXES if prefix not in observed]
 
 
+def local_project(project=None):
+    directory = LOCAL.resolve()
+    if project is None:
+        choices = sorted((directory / "topology").glob("*/综合实验-RIP-DNS-HTTP.topo"))
+        if not choices:
+            raise ValueError("请先准备综合实验工程。")
+        project = choices[-1]
+    project = project.resolve(strict=True)
+    if project.suffix.lower() != ".topo" or not project.is_file() or not project.is_relative_to(directory):
+        raise ValueError("请选择综合实验 local 目录下的拓扑。")
+    validate_topology(read_topology(project))
+    return project
+
+
 def collect_r1(project):
     if not project.resolve().is_relative_to(LOCAL.resolve()):
         raise ValueError("请把工程和实测记录放在 exp-comprehensive/local 下。")
