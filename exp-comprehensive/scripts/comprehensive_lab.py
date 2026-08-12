@@ -151,6 +151,10 @@ def validate_topology(root):
         raise ValueError("设备之间的连线或端口与课件不符。")
 
 
+def figure_directory(batch):
+    return ROOT / "figure" / batch.name
+
+
 def prepare():
     bundle = LOCAL / "topology" / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     project = bundle / "综合实验-RIP-DNS-HTTP.topo"
@@ -160,6 +164,7 @@ def prepare():
     ET.ElementTree(root).write(project, encoding="utf-8", xml_declaration=True)
     for name in ("config", "www", "downloads", "figure", "records"):
         (bundle / name).mkdir()
+    figure_directory(bundle).mkdir(parents=True, exist_ok=True)
     for name in ROUTER_IPS:
         (bundle / "config" / f"{name}.cfg").write_text("\n".join(router_commands(name)) + "\n", encoding="ascii")
     (bundle / "www" / HTTP_FILE).write_text(
@@ -230,6 +235,7 @@ def show_plan(project):
     print(f"三台客户端的 DNS 均为 {DNS_IP}。")
     print(f"DNS UDP 53  {DOMAIN} -> {ENDPOINTS['WWW'][0]}")
     print(f"WWW TCP 80  文件根目录 {project.parent / 'www'}")
+    print(f"现场截图目录 {figure_directory(project.parent)}")
     print("R1 执行 display ip routing-table，保存实际输出。")
     for target in PING_TARGETS:
         print(f"Client1 执行 ping {target}")
