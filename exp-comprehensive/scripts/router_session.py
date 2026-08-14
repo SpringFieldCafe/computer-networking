@@ -1,5 +1,7 @@
 """核对综合实验的 Console 和路由接口。"""
 
+from contextlib import ExitStack
+import json
 import re
 import socket
 import time
@@ -60,3 +62,51 @@ def check_interfaces(text, role, *, allow_blank=False):
             continue
         if address != f"{ip}/24" or (physical, protocol) != ("up", "up"):
             raise ConsoleError(f"{role} {name} 当前 {address} {physical}/{protocol}，预期 {ip}/24 up/up")
+
+
+def save_json(path, value):
+    path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def collect_routers(package, expected_pid):
+    verify_console_owner(expected_pid)
+    state = {}
+    with ExitStack() as stack:
+        consoles = {}
+        for role, port in zip(ROUTERS, PORTS):
+            sock = vrp_connection(stack, port)
+            log = stack.enter_context((package / f"{role}-console.txt").open("a", encoding="utf-8"))
+            wait_for_router_prompt(sock, role, log)
+            interfaces = lab.query(sock, "display ip interface brief", log)
+            check_interfaces(interfaces, role, allow_blank=True)
+            consoles[role] = (sock, log)
+
+        for role, (sock, log) in consoles.items():
+            for line in lab.router_commands(role):
+                lab.query(sock, line, log)
+            brief = lab.query(sock, "display ip interface brief", log)
+            check_interfaces(brief, role)
+            (package / f"{role}-interfaces.txt").write_text(brief + "\n", encoding="utf-8")
+            print(f"{role} 接口已回读，地址与工程一致。", flush=True)
+
+        print("正在等待 RIPv2 学到远端路由。", flush=True)
+        pending = set(ROUTERS)
+        deadline = time.monotonic() + 100
+        while pending and time.monotonic() < deadline:
+            for role in tuple(pending):
+                sock, log = consoles[role]
+                result = lab.query(sock, "display ip routing-table", log)
+                (package / f"{role}-routing-table.txt").write_text(result + "\n", encoding="utf-8")
+                observed = lab.observed_rip_routes(result, role)
+                expected = lab.RIP_ROUTES[role]
+                state[role] = {"rip_routes": observed, "expected": expected}
+                if observed == expected:
+                    pending.remove(role)
+                    print(f"{role} RIP 下一跳已核对。", flush=True)
+            if pending:
+                time.sleep(3)
+
+    save_json(package / "router-results.json", state)
+    if pending:
+        raise RuntimeError("RIP 尚未核对通过：" + "、".join(sorted(pending)))
+    return state
