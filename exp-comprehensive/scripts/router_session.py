@@ -110,3 +110,43 @@ def collect_routers(package, expected_pid):
     if pending:
         raise RuntimeError("RIP 尚未核对通过：" + "、".join(sorted(pending)))
     return state
+
+
+def save_vrp(sock, log):
+    sock.sendall(b"save vrpcfg.zip\r")
+    chunks = []
+    for _ in range(3):
+        try:
+            chunks.append(read_prompt(sock, 35))
+            break
+        except ConsoleError as exc:
+            chunks.append(exc.partial)
+            if not re.search(r"(?is)(?:continue|save|overwrite).{0,180}\[\s*y\s*/\s*n\s*\]\s*:?\s*$", exc.partial):
+                raise
+            sock.sendall(b"y\r")
+    text = "\n".join(chunks)
+    log.write("\n>>> save\n" + text + "\n")
+    log.flush()
+    return bool(re.search(r"(?i)\bsuccess(?:fully)?\b", text))
+
+
+def persist_routers(package, pid):
+    verify_console_owner(pid)
+    state_file = package / "router-results.json"
+    state = json.loads(state_file.read_text(encoding="utf-8"))
+    for role, port in zip(ROUTERS, PORTS):
+        with ExitStack() as stack:
+            sock = vrp_connection(stack, port)
+            log = stack.enter_context((package / f"{role}-console.txt").open("a", encoding="utf-8"))
+            if not lab.query(sock, "", log).rstrip().endswith(f"<{role}>"):
+                raise RuntimeError(f"{role} 不在用户视图")
+            check_interfaces(lab.query(sock, "display ip interface brief", log), role)
+            save_vrp(sock, log)
+            saved = lab.query(sock, "display saved-configuration", log)
+            (package / f"{role}-saved-configuration.txt").write_text(saved + "\n", encoding="utf-8")
+            state.setdefault(role, {})["saved"] = bool(re.search(r"(?im)^\s*version\s+2\s*$", saved) and all(
+                re.search(rf"(?im)^\s*ip address {re.escape(ip)} {re.escape(lab.MASK)}\s*$", saved)
+                for ip in lab.ROUTER_IPS[role].values()
+            ))
+            save_json(state_file, state)
+            print(f"{role} 启动配置回读：" + ("通过" if state[role]["saved"] else "待核对"), flush=True)
