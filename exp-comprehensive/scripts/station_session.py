@@ -1,8 +1,13 @@
 """配置和核对综合实验的模拟服务器及终端。"""
 
+from dataclasses import replace
+import re
+from shutil import copy2
+
 import comprehensive_lab as lab
 from native_windows import child_device, record_photo
 from router_session import save_json
+from pc_console import PCConsole, Win32Native, parse_ping
 import server_session
 
 
@@ -28,3 +33,51 @@ def setup_services(project, pid, package, figures):
         record_photo(pid, native, root.hwnd, figures / "www.png", package)
     save_json(package / "server-results.json", result)
     print("DNS 记录和 WWW 根目录均已回读。", flush=True)
+
+
+class ClientWindows(Win32Native):
+    """仅把综合实验的 Client1 窗口名映射到实验三 PCConsole 的源名。"""
+
+    def windows(self):
+        return [replace(w, title="PC1") if w.class_name == "#32770" and
+                w.title in ("Client1", "PC-Client1", "PC Client1") else w for w in super().windows()]
+
+
+def parse_station_ping(raw, target, expected):
+    ip, gateway = lab.ENDPOINTS["Client1"]
+    if target != expected:
+        heading = rf"(?im)^([ \t]*)Ping[ \t]+{re.escape(target)}[ \t]+\[{re.escape(expected)}\][ \t]*:"
+        raw, matches = re.subn(heading, rf"\1Ping {expected}:", raw)
+        if matches != 1:
+            result = parse_ping(raw, expected, 4, source_ip=ip, gateway_ip=gateway)
+            return {**result, "unknown": True, "target_verified": False}
+    return parse_ping(raw, expected, 4, source_ip=ip, gateway_ip=gateway)
+
+
+def collect_client(project, pid, package, figures):
+    root = lab.read_topology(project)
+    dev = next(node for node in root.findall("devices/dev") if node.get("name") == "Client1")
+    ip, gateway = lab.ENDPOINTS["Client1"]
+    console = PCConsole(pid, {"PC1": {"ip": ip, "gateway": gateway, "mask": lab.MASK,
+                                     "mac": dev.get("system_mac")}},
+                        native=ClientWindows(pid), local_root=lab.LOCAL, capture_screenshots=False)
+    probe = console.probe(output_dir=package)
+    if probe["status"] != "ready":
+        raise RuntimeError("打开 Client1 的「命令行」页后再接续操作。" + str(probe.get("error", "")))
+    results = []
+    initial = package / "client1-results.json"
+    retained = package / "client1-first-run.json"
+    if initial.is_file() and not retained.exists():
+        copy2(initial, retained)
+    targets = [(target, target) for target in lab.PING_TARGETS[:2]]
+    targets.append((lab.DOMAIN, lab.ENDPOINTS["WWW"][0]))
+    for index, (target, expected_ip) in enumerate(targets, 1):
+        identity = console._preflight("PC1", package)
+        output = console._execute("PC1", f"ping {target} -c 4 -w 1000", package)
+        parsed = parse_station_ping(output["raw_text"], target, expected_ip)
+        results.append({"target": target, "expected_ip": expected_ip, "status": output["status"],
+                        "ipconfig": identity["raw_file"], "raw_file": output["raw_file"], **parsed})
+        save_json(package / "client1-results.json", results)
+        if parsed["received"]:
+            record_photo(pid, console.native, output["control_handle"], figures / f"ping-{index}.png", package)
+        print(target, output["status"], parsed, flush=True)
