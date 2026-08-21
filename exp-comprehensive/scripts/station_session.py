@@ -81,3 +81,16 @@ def collect_client(project, pid, package, figures):
         if parsed["received"]:
             record_photo(pid, console.native, output["control_handle"], figures / f"ping-{index}.png", package)
         print(target, output["status"], parsed, flush=True)
+
+
+def find_http_client(project, pid):
+    root = lab.read_topology(project)
+    device = next(node for node in root.findall("./devices/dev") if node.get("name") == "Client2")
+    expected = re.search(r"(?:^|\s)-eth\s+(\S+)", device.get("settings", ""))
+    if not expected:
+        raise ValueError("所选工程未声明 Client2 的模拟 MAC。")
+    native, windows, dialog = child_device(pid, "Client2")
+    mac = native.text(server_session.control(windows, "Edit", 1003).hwnd)
+    if re.sub(r"[-:]", "", mac).casefold() != re.sub(r"[-:]", "", expected[1]).casefold():
+        raise RuntimeError("Client2 实际 MAC 与所选工程不一致。")
+    return native, windows, dialog
