@@ -1,8 +1,10 @@
 """配置和核对综合实验的模拟服务器及终端。"""
 
 from dataclasses import replace
+from hashlib import sha256
 import re
 from shutil import copy2
+import time
 
 import comprehensive_lab as lab
 from native_windows import child_device, record_photo
@@ -94,3 +96,39 @@ def find_http_client(project, pid):
     if re.sub(r"[-:]", "", mac).casefold() != re.sub(r"[-:]", "", expected[1]).casefold():
         raise RuntimeError("Client2 实际 MAC 与所选工程不一致。")
     return native, windows, dialog
+
+
+def http_url():
+    return f"http://{lab.DOMAIN}/{lab.HTTP_FILE}"
+
+
+def http_client(project, pid, package, figures):
+    native, windows, _ = find_http_client(project, pid)
+    field = server_session.control(windows, "Edit", 4000)
+    output = server_session.control(windows, "Edit", 4003, field.parent)
+    button = server_session.control(windows, "Button", 4001, field.parent)
+    download = project.parent / "downloads" / lab.HTTP_FILE
+    source = project.parent / "www" / lab.HTTP_FILE
+    if download.exists():
+        raise RuntimeError(f"本轮已有下载文件，请先核对 {download}。")
+    digest = sha256(source.read_bytes()).hexdigest()
+    url = http_url()
+    native.set_text(field, url)
+    before = native.text(output.hwnd)
+    native.click(button, asynchronous=True)
+    status = None
+    deadline = time.monotonic() + 40
+    while time.monotonic() < deadline:
+        current = native.text(output.hwnd)
+        if current != before and (response := re.search(r"HTTP/\d(?:\.\d)? (\d{3})\b", current)):
+            status = int(response[1])
+            (package / "client2-http-response.txt").write_text(url + "\n" + current + "\n", encoding="utf-8")
+            break
+        time.sleep(.35)
+    save_json(package / "http-result.json", {
+        "url": url, "http_status": status, "http_200": status == 200, "expected_sha256": digest, "verified": False,
+    })
+    if status != 200:
+        raise RuntimeError(f"Client2 尚未取得 HTTP 200，已记录状态 {status}。")
+    record_photo(pid, native, field.parent, figures / "http.png", package)
+    print(f"Client2 已收到 HTTP 200。请用保存窗口把文件保存到 {download}。", flush=True)
