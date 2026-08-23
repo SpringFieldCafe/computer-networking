@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from hashlib import sha256
+import json
 import re
 from shutil import copy2
 import time
@@ -132,3 +133,28 @@ def http_client(project, pid, package, figures):
         raise RuntimeError(f"Client2 尚未取得 HTTP 200，已记录状态 {status}。")
     record_photo(pid, native, field.parent, figures / "http.png", package)
     print(f"Client2 已收到 HTTP 200。请用保存窗口把文件保存到 {download}。", flush=True)
+
+
+def compare_download(project, response):
+    download = (project.parent / "downloads" / lab.HTTP_FILE).resolve()
+    source = (project.parent / "www" / lab.HTTP_FILE).resolve()
+    for file in (download, source):
+        if not file.is_relative_to(project.parent) or not file.is_file():
+            raise ValueError("请把 WWW 源文件及 Client2 下载保存在当前批次。")
+    if response.get("http_200") is not True or response.get("url") != http_url():
+        raise ValueError("当前批次缺少本次 HTTP 200 回读。")
+    expected = sha256(source.read_bytes()).hexdigest()
+    received = sha256(download.read_bytes()).hexdigest()
+    if response.get("expected_sha256", expected) != expected or received != expected:
+        raise ValueError("Client2 下载与本轮服务端文件的 SHA-256 不一致。")
+    return {**response, "file": download.name, "bytes": download.stat().st_size,
+            "sha256": received, "verified": True}
+
+
+def finish_download(project, package):
+    evidence = package / "http-result.json"
+    response = json.loads(evidence.read_text(encoding="utf-8"))
+    result = compare_download(project, response)
+    save_json(evidence, result)
+    print(f"Client2 下载已核对：{result['file']}，{result['bytes']} 字节。", flush=True)
+    return result
