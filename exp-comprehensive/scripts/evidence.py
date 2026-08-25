@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 import comprehensive_lab as lab
-from station_session import parse_station_ping
+from station_session import compare_download, parse_station_ping
 
 
 def read_json(path, empty):
@@ -55,3 +55,29 @@ def verified_pings(package):
         if result["target_verified"] and not result["unknown"]:
             verified[target] = result
     return verified
+
+
+def summarize(project, package):
+    package = checked_batch(project, package)
+    routes = verified_routes(package)
+    pings = verified_pings(package)
+    pending = [f"{role} RIP 路由回读" for role in lab.ROUTER_IPS if role not in routes]
+    pending.extend(
+        f"Client1 ping {target}" for target in lab.PING_TARGETS if not pings.get(target, {}).get("received")
+    )
+    servers = read_json(package / "server-results.json", {})
+    dns = servers.get("dns", {})
+    if ([lab.DOMAIN, lab.ENDPOINTS["WWW"][0]] not in dns.get("records", [])
+            or dns.get("ip") != lab.DNS_IP or dns.get("port") != 53):
+        pending.append("DNS 主机记录与端口回读")
+    www = servers.get("www", {})
+    if any(www.get(key) != value for key, value in (
+        ("ip", lab.ENDPOINTS["WWW"][0]), ("port", 80), ("file", lab.HTTP_FILE)
+    )):
+        pending.append("WWW 地址、端口与测试文件回读")
+    try:
+        http = compare_download(project, read_json(package / "http-result.json", {}))
+    except (OSError, ValueError) as exc:
+        http = {}
+        pending.append(str(exc))
+    return {"routes": routes, "pings": pings, "http": http, "pending": pending}
