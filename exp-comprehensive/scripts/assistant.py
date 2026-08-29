@@ -9,16 +9,21 @@ from xml.etree.ElementTree import ParseError
 
 import comprehensive_lab as lab
 import evidence
-from launch_assistant import ensp_pids, process_elevated
+from launch_assistant import ensp_pids, needs_elevation, process_elevated, start_elevated
 from native_windows import project_frame, record_photo
 import router_session
 import station_session
 
 
+HANDOFF = 10
+
+
 def saved_batches(project):
     records = (project.parent / "records").resolve()
-    return sorted((path for path in records.iterdir() if path.is_dir() and path.resolve().parent == records),
-                  reverse=True) if records.is_dir() else []
+    if not records.is_dir():
+        return []
+    batches = (path for path in records.iterdir() if path.is_dir() and path.resolve().parent == records)
+    return sorted(batches, key=lambda path: (path.stat().st_mtime_ns, path.name), reverse=True)
 
 
 def select_batch(project, specified):
@@ -61,8 +66,16 @@ def collect_live(args, project):
         return 0
 
     pid, (native, frame) = controller_pid(project, args.pid)
-    if process_elevated(pid) and not process_elevated():
-        raise RuntimeError("eNSP 正以管理员身份运行，请匹配采集窗口的权限。")
+    if args.worker and not process_elevated():
+        raise RuntimeError("当前采集窗口未取得 eNSP 所需权限。")
+    if needs_elevation(process_elevated(), [process_elevated(pid)]):
+        arguments = ["-B", "-X", "utf8", str(Path(__file__).resolve()), args.action,
+                     "--project", str(project), "--pid", str(pid), "--worker"]
+        if args.records is not None:
+            arguments.extend(("--records", str(args.records.resolve())))
+        if not start_elevated(arguments, cwd=lab.ROOT.parent):
+            raise RuntimeError("管理员采集窗口未启动。")
+        return HANDOFF
     if args.records is None and args.action in ("run", "routers"):
         package = new_batch(project)
     else:
@@ -112,15 +125,30 @@ def verify(project, package):
     return 0
 
 
+def menu(project):
+    print(f"综合实验助手\n拓扑 {project}")
+    print("1 检查工程与保存位置\n2 采集路由器、DNS、WWW 和终端\n"
+          "3 核对已保存的 HTTP 下载\n4 复核本地证据\n0 退出")
+    actions = {"0": None, "1": "check", "2": "run", "3": "finish", "4": "verify"}
+    while (choice := input("选择操作 ").strip()) not in actions:
+        print("请输入 0–4。")
+    return actions[choice]
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", nargs="?", choices=("check", "verify", "run", "routers", "stations", "save-routers", "finish"), default="check")
+    parser.add_argument("action", nargs="?", choices=("menu", "check", "verify", "run", "routers", "stations", "save-routers", "finish"), default="menu")
     parser.add_argument("--project", type=Path)
     parser.add_argument("--records", type=Path)
     parser.add_argument("--pid", type=int)
+    parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     try:
         project = lab.local_project(args.project)
+        if args.action == "menu":
+            args.action = menu(project)
+            if args.action is None:
+                return 0
         if args.action == "check":
             show_check(project)
             return 0
@@ -130,6 +158,15 @@ def main(argv=None):
     except (OSError, ValueError, RuntimeError, ParseError, subprocess.SubprocessError) as exc:
         print(f"综合实验操作待处理，{exc}", file=sys.stderr)
         return 1
+    except (EOFError, KeyboardInterrupt):
+        print("当前操作已结束。", file=sys.stderr)
+        return 130
+    finally:
+        if args.worker and sys.stdin.isatty():
+            try:
+                input("按回车关闭采集窗口。")
+            except (EOFError, KeyboardInterrupt):
+                pass
 
 
 if __name__ == "__main__":
