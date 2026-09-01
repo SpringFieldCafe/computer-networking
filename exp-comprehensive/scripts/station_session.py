@@ -121,18 +121,22 @@ def http_client(project, pid, package, figures):
     native.set_text(field, url)
     before = native.text(output.hwnd)
     native.click(button, asynchronous=True)
-    status = None
+    statuses = []
     deadline = time.monotonic() + 40
     while time.monotonic() < deadline:
-        current = native.text(output.hwnd)
-        if current != before and (response := HTTP_STATUS.search(current)):
-            status = int(response[1])
-            (package / "client2-http-response.txt").write_text(url + "\n" + current + "\n", encoding="utf-8")
+        # 控件可能追加回显，也可能用新响应替换整个内容。
+        raw = native.text(output.hwnd).removeprefix(before)
+        statuses = HTTP_STATUS.findall(raw)
+        if statuses:
+            (package / "client2-http-response.txt").write_text(url + "\n" + raw, encoding="utf-8", newline="")
             break
         time.sleep(.35)
+    status = int(statuses[0]) if len(statuses) == 1 else None
     save_json(package / "http-result.json", {
         "url": url, "http_status": status, "http_200": status == 200, "expected_sha256": digest, "verified": False,
     })
+    if len(statuses) > 1:
+        raise RuntimeError("Client2 本次回显含多条 HTTP 状态行，请核对响应原文。")
     if status != 200:
         raise RuntimeError(f"Client2 尚未取得 HTTP 200，已记录状态 {status}。")
     record_photo(pid, native, field.parent, figures / "http.png", package)
@@ -151,8 +155,7 @@ def confirmed_http_response(package):
     if not transcript.is_file():
         raise ValueError("Client2 的 HTTP 响应原文缺失。")
     url, _, raw = transcript.read_text(encoding="utf-8-sig").partition("\n")
-    status = HTTP_STATUS.search(raw)
-    if url != response["url"] or status is None or status[1] != "200":
+    if url != response["url"] or HTTP_STATUS.findall(raw) != ["200"]:
         raise ValueError("Client2 的 HTTP 响应原文与本批次的 200 记录不一致。")
     return response
 

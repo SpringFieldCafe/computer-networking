@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import Mock, patch
 
 import station_session as station
 
@@ -57,3 +58,35 @@ class ClientDownloadTests(unittest.TestCase):
         self.download.write_bytes(b"partial")
         with self.assertRaisesRegex(ValueError, "SHA-256"):
             station.compare_download(self.project, self.response)
+
+    def test_appended_error_cannot_reuse_previous_success(self):
+        native = Mock()
+        previous = "HTTP/1.1 200 OK\r\n"
+        native.text.side_effect = [previous, previous + "HTTP/1.1 404 Not Found\r\n"]
+        with patch.object(station, "find_http_client", return_value=(native, [], None)), \
+                patch.object(station.server_session, "control"), patch.object(station, "record_photo") as photo:
+            self.download.unlink()
+            with self.assertRaisesRegex(RuntimeError, "404"):
+                station.http_client(self.project, 1, self.package, self.package)
+            photo.assert_not_called()
+        self.assertEqual(json.loads(self.record.read_text(encoding="utf-8"))["http_status"], 404)
+        self.assertEqual(self.transcript.read_text(encoding="utf-8").splitlines(),
+                         [station.http_url(), "HTTP/1.1 404 Not Found"])
+
+    def test_replaced_response_accepts_new_success(self):
+        native = Mock()
+        native.text.side_effect = ["HTTP/1.1 404 Not Found", "HTTP/1.1 200 OK"]
+        self.download.unlink()
+        with patch.object(station, "find_http_client", return_value=(native, [], None)), \
+                patch.object(station.server_session, "control"), patch.object(station, "record_photo") as photo, \
+                patch("builtins.print"):
+            station.http_client(self.project, 1, self.package, self.package)
+            photo.assert_called_once()
+        self.assertTrue(station.confirmed_http_response(self.package)["http_200"])
+
+    def test_offline_review_rejects_ambiguous_status_lines(self):
+        self.record.write_text(json.dumps(self.response), encoding="utf-8")
+        with self.transcript.open("a", encoding="utf-8") as log:
+            log.write("HTTP/1.1 404 Not Found\n")
+        with self.assertRaisesRegex(ValueError, "HTTP"):
+            station.confirmed_http_response(self.package)
