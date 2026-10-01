@@ -9,7 +9,7 @@ from pathlib import Path
 import shutil
 import subprocess
 
-from transport_lab import APP_IP, DOMAIN, FTP_DOMAIN, HTTP_FILE, LOCAL, ROUTER_IP
+from transport_lab import APP_IP, DOMAIN, FTP_DOMAIN, FTP_FILE, HTTP_FILE, LOCAL, ROUTER_IP
 from analyze_capture import AnalysisError, ascii_temporary_directory, integer, parse_export, resolve_tshark
 
 BASIC = ("frame.number", "frame.time_relative", "ip.src", "ip.dst")
@@ -25,7 +25,7 @@ def app_field_names(binary):
     output = subprocess.run([str(binary), "-G", "fields"], capture_output=True, timeout=30, check=True).stdout
     fields = {parts[2] for line in output.decode("utf-8", errors="replace").splitlines()
               if len(parts := line.split("\t")) >= 3 and parts[0] == "F"}
-    selected = {field: field for field in APP_FIELDS}
+    selected = {field: field for field in (*APP_FIELDS, "ftp.request.arg")}
     selected["dns.answer"] = next((field for field in ("dns.a", "dns.resp.addr") if field in fields), None)
     if missing := [field for field, name in selected.items() if name not in fields]:
         raise AnalysisError("当前 TShark 缺少字段 " + ", ".join(missing))
@@ -128,11 +128,9 @@ def application_evidence(packets):
     clients = {APP_IP["Client"], APP_IP["PC1"]}
     domains = {DOMAIN: APP_IP["WWW"], FTP_DOMAIN: APP_IP["FTP"]}
     pending_dns = {}
-    dns_pairs = []
     http_requests = defaultdict(deque)
-    ftp_downloads = set()
-    http_pairs = []
-    ftp_ok = False
+    ftp_downloads = {}
+    dns_pairs, http_pairs, ftp_pairs = [], [], []
 
     for row in packets:
         src, dst, frame = row["ip.src"], row["ip.dst"], row["frame.number"]
@@ -171,26 +169,32 @@ def application_evidence(packets):
 
         ftp_side = direction(row, APP_IP["Client"], APP_IP["FTP"], "21")
         if ftp_side == "request" and stream is not None:
-            for command in row["ftp.request.command"].upper().split("|"):
-                if command == "RETR":
-                    ftp_downloads.add(stream)
-                    label = "FTP RETR"
-                elif command in ("LIST", "NLST", "MLSD", "STOR", "APPE"):
-                    ftp_downloads.discard(stream)
+            arguments = row["ftp.request.arg"].split("|")
+            for index, command in enumerate(row["ftp.request.command"].upper().split("|")):
+                if command in ("RETR", "LIST", "NLST", "MLSD", "STOR", "APPE", "ABOR"):
+                    ftp_downloads.pop(stream, None)
+                if command == "RETR" and index < len(arguments):
+                    if arguments[index].strip() in (FTP_FILE, f"/{FTP_FILE}"):
+                        ftp_downloads[stream] = frame
+                        label = "FTP RETR"
         if ftp_side == "response" and row["ftp.response.code"]:
             label = "FTP 响应"
             for code in row["ftp.response.code"].split("|"):
-                if stream in ftp_downloads and (code == "226" or (integer(code) or 0) >= 400):
-                    ftp_ok |= code == "226"
-                    ftp_downloads.discard(stream)
+                if code == "226" or (integer(code) or 0) >= 400:
+                    request = ftp_downloads.pop(stream, None)
+                    if request is not None and code == "226":
+                        ftp_pairs.append({"stream": stream, "file": FTP_FILE, "request_frame": request,
+                                          "response_frame": frame})
 
         if label:
-            # 只导出协议元数据，保留下载请求类型和响应码。
-            observation = {"事件": label, **row}
+            # FTP 参数可能含登录信息。仅保留命令类型、响应码和验证过的文件名。
+            observation = {"事件": label, **{field: row[field] for field in APP_FIELDS}}
             observation["ftp.request.command"] = "RETR" if label == "FTP RETR" else ""
             observations.append(observation)
 
-    return {"dns_answers": sorted({pair["domain"] for pair in dns_pairs}), "dns_pairs": dns_pairs, "http_get_200": bool(http_pairs), "http_pairs": http_pairs, "ftp_retr_226": ftp_ok}, observations
+    return {"dns_answers": sorted({pair["domain"] for pair in dns_pairs}), "dns_pairs": dns_pairs,
+            "http_get_200": bool(http_pairs), "http_pairs": http_pairs,
+            "ftp_retr_226": bool(ftp_pairs), "ftp_pairs": ftp_pairs}, observations
 
 
 def write_csv(path, rows, fields):
