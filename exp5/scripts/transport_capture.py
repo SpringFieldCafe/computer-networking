@@ -197,6 +197,16 @@ def application_evidence(packets):
             "ftp_retr_226": bool(ftp_pairs), "ftp_pairs": ftp_pairs}, observations
 
 
+def missing_application_evidence(summaries):
+    answers = {name for summary in summaries for name in summary["dns_answers"]}
+    missing = [f"DNS {name} 的请求与正确应答" for name in (DOMAIN, FTP_DOMAIN) if name not in answers]
+    if not any(summary["http_get_200"] for summary in summaries):
+        missing.append(f"HTTP {HTTP_FILE} 的 GET/200")
+    if not any(summary["ftp_retr_226"] for summary in summaries):
+        missing.append(f"FTP {FTP_FILE} 的 RETR/226")
+    return missing
+
+
 def write_csv(path, rows, fields):
     with path.open("x", encoding="utf-8-sig", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=fields)
@@ -211,6 +221,7 @@ def main():
     parser.add_argument("--stream", type=int, help="Telnet 捕获包含多条连接时指定 tcp.stream")
     parser.add_argument("--absolute", action="store_true", help="TCP 表使用原始序号，默认使用相对序号")
     parser.add_argument("--tshark", help="已有的 tshark.exe 路径")
+    parser.add_argument("--require-complete", action="store_true", help="保存分析结果后，证据缺项时返回非零状态")
     args = parser.parse_args()
     if args.mode == "telnet" and len(args.captures) != 1:
         parser.error("Telnet 分析接受一份 R1–R2 链路抓包")
@@ -226,6 +237,7 @@ def main():
             summary, rows = telnet_evidence(packets, args.stream)
             summary.update(input=args.captures[0].name,
                            sequence_numbers="absolute" if args.absolute else "relative")
+            missing = summary["missing"]
             output.mkdir(parents=True)
             write_csv(output / "telnet-tcp.csv", rows, list(rows[0]))
             print(f"TCP 三次握手齐全，已提取 {len(rows) - 3}/7 个数据阶段包。")
@@ -237,12 +249,15 @@ def main():
                 summaries.append({"capture": path.name, **status})
                 events.extend({"抓包": path.name, **row} for row in rows)
             summary = summaries
+            missing = missing_application_evidence(summaries)
             output.mkdir(parents=True)
             write_csv(output / "applications.csv", events, ("抓包", "事件", *APP_FIELDS))
         (output / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     except (AnalysisError, ValueError, OSError, subprocess.SubprocessError) as exc:
         parser.exit(1, f"抓包分析停止：{exc}\n")
     print(f"分析目录 {output}")
+    if args.require_complete and missing:
+        parser.exit(1, "提交证据待补：" + "；".join(missing) + "\n")
 
 
 if __name__ == "__main__":
