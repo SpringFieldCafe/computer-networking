@@ -1,14 +1,82 @@
-"""Identify the eNSP-native service windows for the selected experiment."""
+"""配置选中实验工程内 eNSP 原生 DNS、WWW 和 FTP 服务。"""
 
+from contextlib import contextmanager
 import ctypes as C
 from ctypes import wintypes as W
 from ipaddress import IPv4Address
 import json
 from pathlib import Path
+import re
 import subprocess
+import time
+from uuid import UUID
 
 import transport_lab as lab
 from pc_console import Win32Native
+
+
+WM_SETTEXT, WM_COMMAND = 0x000C, 0x0111
+IPM_SETADDRESS = 0x0465
+LVM_GETITEMCOUNT = 0x1004
+
+DNS_ENTRIES = {lab.DOMAIN: lab.APP_IP["WWW"], lab.FTP_DOMAIN: lab.APP_IP["FTP"]}
+
+
+class VariantValue(C.Union):
+    _fields_ = [("integer", W.LONG), ("pointer_pair", C.c_void_p * 2)]
+
+
+class Variant(C.Structure):
+    _anonymous_ = ("value",)
+    _fields_ = [("kind", W.WORD), ("reserved", W.WORD * 3), ("value", VariantValue)]
+
+
+class AccessibleItems:
+    """通过系统 IAccessible 接口读取原生列表或目录树条目。"""
+
+    def __init__(self, hwnd):
+        access = C.WinDLL("oleacc").CreateStdAccessibleObject
+        access.argtypes = [W.HWND, W.LONG, C.c_void_p, C.POINTER(C.c_void_p)]
+        access.restype = W.LONG
+        iid = (C.c_ubyte * 16).from_buffer_copy(UUID("618736e0-3c3d-11cf-810c-00aa00389b71").bytes_le)
+        self.pointer = C.c_void_p()
+        if access(hwnd, -4, iid, C.byref(self.pointer)) != 0 or not self.pointer:
+            raise RuntimeError("读取 eNSP 目录或 DNS 列表失败。")
+        self.vtable = C.cast(self.pointer, C.POINTER(C.POINTER(C.c_void_p))).contents
+        self.free_text = C.WinDLL("oleaut32").SysFreeString
+        self.free_text.argtypes = [C.c_void_p]
+        self.free_text.restype = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        C.WINFUNCTYPE(W.ULONG, C.c_void_p)(self.vtable[2])(self.pointer)
+
+    def text(self, index, method=10):
+        child = Variant()
+        child.kind, child.integer = 3, index  # VT_I4: 原生控件条目编号
+        value = C.c_void_p()
+        read = C.WINFUNCTYPE(W.LONG, C.c_void_p, Variant, C.POINTER(C.c_void_p))(self.vtable[method])
+        status = read(self.pointer, child, C.byref(value))
+        try:
+            return C.wstring_at(value) if status == 0 and value else ""
+        finally:
+            self.free_text(value)
+
+
+@contextmanager
+def accessibility():
+    ole = C.WinDLL("ole32")
+    ole.CoInitializeEx.argtypes = [C.c_void_p, W.DWORD]
+    ole.CoInitializeEx.restype = W.LONG
+    status = ole.CoInitializeEx(None, 2)
+    if status not in (0, 1):
+        raise RuntimeError("无法初始化 Windows 控件的读取接口。")
+    try:
+        yield
+    finally:
+        ole.CoUninitialize()
 
 
 def control(windows, kind, number, parent=None):
@@ -22,6 +90,8 @@ def control(windows, kind, number, parent=None):
 class ServerWindow(Win32Native):
     def __init__(self, pid):
         super().__init__(pid)
+        self.u.PostMessageW.argtypes = [W.HWND, W.UINT, W.WPARAM, W.LPARAM]
+        self.u.PostMessageW.restype = W.BOOL
         self.u.GetWindowRect.argtypes = [W.HWND, C.POINTER(W.RECT)]
         self.u.GetWindowRect.restype = W.BOOL
 
@@ -35,6 +105,70 @@ class ServerWindow(Win32Native):
         fields = [item for item in windows if item.parent == widget.hwnd and item.class_name == "Edit"]
         address = ".".join(self.text(item.hwnd) for item in sorted(fields, key=left))
         return str(IPv4Address(address))
+
+    def set_text(self, item, value):
+        buffer = C.create_unicode_buffer(value)
+        if not self.send(item.hwnd, WM_SETTEXT, 0, C.addressof(buffer)) or self.text(item.hwnd) != value:
+            raise RuntimeError("eNSP 设置项写入后回读不一致。")
+
+    def click(self, button, *, parent=None, asynchronous=False):
+        if self.pid_of(button.hwnd) != self.pid or not self.u.IsWindowEnabled(button.hwnd):
+            raise RuntimeError("eNSP 按钮当前不可用，请检查设备状态。")
+        target = button.parent if parent is None else parent
+        if asynchronous:
+            if self.pid_of(target) != self.pid or not self.u.PostMessageW(target, WM_COMMAND,
+                                                                         button.control_id, button.hwnd):
+                raise RuntimeError("无法向 eNSP 提交目录选择。")
+        else:
+            self.send(target, WM_COMMAND, button.control_id, button.hwnd)
+
+    def verify_started(self, start, stop):
+        if not self.u.IsWindowEnabled(stop.hwnd):
+            self.click(start)
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline:
+            if self.u.IsWindowEnabled(stop.hwnd) and not self.u.IsWindowEnabled(start.hwnd):
+                return
+            time.sleep(.10)
+        raise RuntimeError("eNSP 服务启动后未显示运行状态。")
+
+    def dns_rows(self, listing):
+        rows = []
+        with AccessibleItems(listing.hwnd) as items:
+            for index in range(1, self.send(listing.hwnd, LVM_GETITEMCOUNT) + 1):
+                domain = items.text(index).casefold().rstrip(".")
+                address = re.search(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", items.text(index, method=12))
+                if not domain or address is None:
+                    raise RuntimeError("DNS 列表中有无法核对的记录。")
+                rows.append((domain, address[0]))
+        return rows
+
+    def configure_dns(self, windows):
+        listing = control(windows, "SysListView32", 1011)
+        pane = listing.parent
+        port = control(windows, "Edit", 1004, pane)
+        start, stop = [control(windows, "Button", number, pane) for number in (1005, 1015)]
+        if self.text(port.hwnd) != "53":
+            if self.u.IsWindowEnabled(stop.hwnd):
+                raise RuntimeError("DNS 已在其它端口运行，请先在 DNS 页停止后重试。")
+            self.set_text(port, "53")
+        rows = self.dns_rows(listing)
+        for domain, expected in DNS_ENTRIES.items():
+            addresses = {address for name, address in rows if name == domain}
+            if addresses and addresses != {expected}:
+                raise RuntimeError(f"DNS 中 {domain} 已有不同的地址，请在 DNS 页校正后重试。")
+            if expected in addresses:
+                continue
+            hostname = control(windows, "Edit", 1000, pane)
+            address = control(windows, "SysIPAddress32", 1002, pane)
+            self.set_text(hostname, domain)
+            self.send(address.hwnd, IPM_SETADDRESS, 0, int(IPv4Address(expected)))
+            if self.ipv4(windows, address) != expected:
+                raise RuntimeError(f"DNS 地址 {expected} 写入后回读不一致。")
+            self.click(control(windows, "Button", 1006, pane))
+            if (domain, expected) not in self.dns_rows(listing):
+                raise RuntimeError(f"DNS 未保存 {domain} 对应的记录。")
+        self.verify_started(start, stop)
 
 
 def discover_servers(controller):
