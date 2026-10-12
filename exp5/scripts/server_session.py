@@ -18,7 +18,9 @@ from pc_console import Win32Native
 WM_SETTEXT, WM_COMMAND = 0x000C, 0x0111
 IPM_SETADDRESS = 0x0465
 LVM_GETITEMCOUNT = 0x1004
-
+TVM_EXPAND, TVM_GETNEXTITEM, TVM_SELECTITEM, TVM_MAP_TO_ACCESS_ID = 0x1102, 0x110A, 0x110B, 0x112B
+TREE_ROOT, TREE_NEXT, TREE_CHILD, TREE_SELECTION = 0, 1, 4, 9
+TREE_EXPAND = 2
 DNS_ENTRIES = {lab.DOMAIN: lab.APP_IP["WWW"], lab.FTP_DOMAIN: lab.APP_IP["FTP"]}
 
 
@@ -169,6 +171,73 @@ class ServerWindow(Win32Native):
             if (domain, expected) not in self.dns_rows(listing):
                 raise RuntimeError(f"DNS 未保存 {domain} 对应的记录。")
         self.verify_started(start, stop)
+
+    def tree_children(self, tree, item):
+        self.send(tree, TVM_EXPAND, TREE_EXPAND, item)
+        child = self.send(tree, TVM_GETNEXTITEM, TREE_CHILD, item)
+        while child:
+            yield child
+            child = self.send(tree, TVM_GETNEXTITEM, TREE_NEXT, child)
+
+    def find_folder(self, tree, path):
+        current = self.send(tree, TVM_GETNEXTITEM, TREE_ROOT)
+        desktop = Path.home() / "Desktop"
+        with AccessibleItems(tree) as items:
+            def label(item):
+                return items.text(self.send(tree, TVM_MAP_TO_ACCESS_ID, item)).casefold()
+
+            def select(parent, names):
+                matches = [item for item in self.tree_children(tree, parent) if label(item) in names]
+                if len(matches) != 1:
+                    raise RuntimeError(f"eNSP 的目录选择器未唯一定位 {path}。")
+                return matches[0]
+
+            if not current:
+                raise RuntimeError("eNSP 的目录选择器尚未显示目录树。")
+            if path.is_relative_to(desktop) and label(current) in {"桌面", "desktop"}:
+                parts = path.relative_to(desktop).parts
+            else:
+                computer = select(current, {"此电脑", "计算机", "我的电脑", "this pc", "computer", "my computer"})
+                drive = path.drive.casefold()
+                disks = [item for item in self.tree_children(tree, computer)
+                         if label(item).endswith(f"({drive})") or label(item) == drive]
+                if len(disks) != 1:
+                    raise RuntimeError(f"eNSP 的目录选择器未显示驱动器 {path.drive}。")
+                current, parts = disks[0], path.parts[1:]
+            for part in parts:
+                names = {part.casefold(), "用户"} if part.casefold() == "users" else {part.casefold()}
+                current = select(current, names)
+        return current
+
+    def choose_folder(self, browse, root, folder):
+        existing = {item.hwnd for item in self.windows()}
+        self.click(browse, asynchronous=True)
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            windows = self.windows()
+            trees = [item for item in windows if item.hwnd not in existing
+                     and item.class_name == "SysTreeView32" and item.control_id == 14145]
+            if len(trees) == 1:
+                break
+            time.sleep(.10)
+        else:
+            raise RuntimeError("eNSP 的文件夹选择窗口未就绪。")
+        tree, = trees
+        dialog = tree.parent
+        try:
+            selected = self.find_folder(tree.hwnd, folder)
+            self.send(tree.hwnd, TVM_SELECTITEM, TREE_SELECTION, selected)
+            self.click(control(windows, "Button", 1, dialog), asynchronous=True)
+            deadline = time.monotonic() + 6
+            while self.u.IsWindow(dialog) and time.monotonic() < deadline:
+                time.sleep(.10)
+            if self.u.IsWindow(dialog) or Path(self.text(root.hwnd)) != folder:
+                raise RuntimeError(f"eNSP 未确认文件根目录 {folder}。")
+        finally:
+            if self.u.IsWindow(dialog):
+                cancel = control(windows, "Button", 2, dialog)
+                if self.u.IsWindowEnabled(cancel.hwnd):
+                    self.click(cancel, asynchronous=True)
 
 
 def discover_servers(controller):
