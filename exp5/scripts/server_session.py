@@ -239,6 +239,21 @@ class ServerWindow(Win32Native):
                 if self.u.IsWindowEnabled(cancel.hwnd):
                     self.click(cancel, asynchronous=True)
 
+    def configure_files(self, windows, folder, expected_port, *, tree_id, port_id, root_id, browse_id,
+                        start_id, stop_id):
+        pane = control(windows, "SysTreeView32", tree_id).parent
+        port, root = [control(windows, "Edit", number, pane) for number in (port_id, root_id)]
+        start, stop = [control(windows, "Button", number, pane) for number in (start_id, stop_id)]
+        correct_port = self.text(port.hwnd) == expected_port
+        correct_folder = Path(self.text(root.hwnd)) == folder
+        if self.u.IsWindowEnabled(stop.hwnd) and not (correct_port and correct_folder):
+            raise RuntimeError("服务已在其他端口或目录运行，请先在服务器页停止后重试。")
+        if not correct_port:
+            self.set_text(port, expected_port)
+        if not correct_folder:
+            self.choose_folder(control(windows, "Button", browse_id, pane), root, folder)
+        self.verify_started(start, stop)
+
 
 def discover_servers(controller):
     parent = Path(Win32Native(controller).process_image()).parent
@@ -265,3 +280,25 @@ def discover_servers(controller):
     if missing:
         raise RuntimeError(f"在当前 eNSP 工程中未找到已启动的 {'、'.join(missing)} 设备。")
     return servers
+
+
+def configure(bundle, controller):
+    bundle = bundle.resolve()
+    www, ftp = (bundle / "www").resolve(), (bundle / "ftp").resolve()
+    if not all(folder.is_relative_to(bundle) for folder in (www, ftp)):
+        raise ValueError("服务文件根目录必须属于本轮实验工程。")
+    if not (www / lab.HTTP_FILE).is_file() or not (ftp / lab.FTP_FILE).is_file():
+        raise ValueError("本轮缺少 WWW 或 FTP 服务文件，请核对运行工程。")
+    servers = discover_servers(controller)
+    with accessibility():
+        server, windows = servers["DNS"]
+        server.configure_dns(windows)
+        print("DNS 已启动，已核对 WWW 和 FTP 的两条域名记录。", flush=True)
+        server, windows = servers["WWW"]
+        server.configure_files(windows, www, "80", tree_id=3006, port_id=3013, root_id=3004,
+                               browse_id=3005, start_id=3007, stop_id=3012)
+        print(f"WWW 已启动，文件根目录 {www}", flush=True)
+        server, windows = servers["FTP"]
+        server.configure_files(windows, ftp, "21", tree_id=1007, port_id=1004, root_id=1002,
+                               browse_id=1003, start_id=1006, stop_id=3000)
+        print(f"FTP 已启动，文件根目录 {ftp}", flush=True)
