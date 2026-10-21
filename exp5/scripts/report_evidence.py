@@ -1,8 +1,10 @@
 """Select evidence files from a single experiment batch."""
 
+import json
 from pathlib import Path
 
 import transport_lab as lab
+from capture_workflow import sha256
 
 
 CAPTURE_LINKS = {"telnet": "R1–R2", "dns": "PC1–LSW1", "client": "Client–LSW1"}
@@ -18,10 +20,37 @@ CAPTURE_SUFFIXES = (".pcap", ".pcapng", ".cap")
 IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".bmp")
 
 
+def latest_exported_captures(bundle):
+    """离线归档沿用最近一套已导出的三链路窗口。"""
+    bundle_root = bundle.resolve()
+    summaries = (bundle / "records" / "capture").glob("实验五-*/capture-summary.json")
+    for path in sorted(summaries, key=lambda item: item.stat().st_mtime_ns, reverse=True):
+        try:
+            snapshot = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        windows = snapshot.get("capture_evidence", {})
+        if not all(windows.get(link, {}).get("frame_count") for link in CAPTURE_LINKS.values()):
+            continue
+        files = {}
+        for role, link in CAPTURE_LINKS.items():
+            window = windows[link]
+            source = path.parent / Path(window["window_path"]).name
+            if (source.resolve().parent != path.parent.resolve()
+                    or not source.resolve().is_relative_to(bundle_root) or not source.is_file()
+                    or sha256(source.read_bytes()) != window["window_sha256"]):
+                raise ValueError(f"本轮已导出的 {link} 抓包与记录不符，{source}。")
+            files[role] = source
+        return files
+    return None
+
+
 def collect_files(project, *, captures=None):
     bundle = project.parent
     bundle_root = bundle.resolve()
     figures = lab.figure_directory(bundle)
+    if captures is None:
+        captures = latest_exported_captures(bundle)
     specs = {
         **{f"capture.{key}": ("captures", key, CAPTURE_SUFFIXES, f"{link} 抓包")
            for key, link in CAPTURE_LINKS.items()},
