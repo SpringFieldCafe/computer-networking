@@ -1,7 +1,10 @@
-"""Select evidence files from a single experiment batch."""
+"""按同一实验批次归档报告材料并核验协议证据。"""
 
+from datetime import datetime
 import json
 from pathlib import Path
+import shutil
+import subprocess
 
 import transport_lab as lab
 from capture_workflow import sha256
@@ -18,6 +21,16 @@ FIGURES = {
 }
 CAPTURE_SUFFIXES = (".pcap", ".pcapng", ".cap")
 IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".bmp")
+
+
+def ignored_output(path):
+    """实验原始材料与分析结果均保存在 Git 忽略的本地位置。"""
+    if not path.resolve().is_relative_to(lab.LOCAL.resolve()):
+        raise ValueError("输出目录必须在实验五的 local 内。")
+    check = subprocess.run(["git", "check-ignore", "--quiet", "--", str(path / ".privacy-check")],
+                           cwd=lab.ROOT.parent, capture_output=True, timeout=10, check=False)
+    if check.returncode:
+        raise ValueError("输出目录尚未由 Git 忽略，请核对当前实验批次。")
 
 
 def latest_exported_captures(bundle):
@@ -90,3 +103,21 @@ def collect_files(project, *, captures=None):
     if log.is_file() and log.resolve().is_relative_to(bundle_root):
         files["console.telnet"] = log
     return files, missing
+
+
+def archive_files(project, files, output):
+    manifest = {}
+    for role, path in files.items():
+        relative = Path("figure", path.name) if role.startswith("figure.") else path.relative_to(project.parent)
+        target = output / "files" / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        digest = sha256(path.read_bytes())
+        shutil.copy2(path, target)
+        if sha256(target.read_bytes()) != digest:
+            raise OSError(f"归档期间文件发生变化，请关闭抓包窗口后重新归档 {relative.as_posix()}。")
+        stat = target.stat()
+        manifest[role] = {
+            "path": target.relative_to(output).as_posix(), "sha256": digest, "bytes": stat.st_size,
+            "modified_at": datetime.fromtimestamp(stat.st_mtime).astimezone().isoformat(timespec="seconds"),
+        }
+    return manifest
