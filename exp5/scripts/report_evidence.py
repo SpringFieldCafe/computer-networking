@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import subprocess
 
+import transport_capture as capture
 import transport_lab as lab
 from capture_workflow import sha256
 
@@ -21,6 +22,7 @@ FIGURES = {
 }
 CAPTURE_SUFFIXES = (".pcap", ".pcapng", ".cap")
 IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".bmp")
+ANALYSIS_ERRORS = (capture.AnalysisError, OSError, ValueError, subprocess.SubprocessError)
 
 
 def ignored_output(path):
@@ -121,3 +123,56 @@ def archive_files(project, files, output):
             "modified_at": datetime.fromtimestamp(stat.st_mtime).astimezone().isoformat(timespec="seconds"),
         }
     return manifest
+
+
+def analyze_captures(output, manifest, tshark, selected_stream):
+    issues = []
+    reports = {"telnet": {}, "applications": [], "downloads": {}}
+    captures = {role.removeprefix("capture."): output / item["path"]
+                for role, item in manifest.items() if role.startswith("capture.")}
+    rows, events = [], []
+    binary = None
+    if captures:
+        try:
+            binary = capture.resolve_tshark(tshark)
+        except ANALYSIS_ERRORS as exc:
+            issues.append(f"TShark 无法用于本轮分析，{exc}")
+
+    if binary and "telnet" in captures:
+        try:
+            fields = {field: field for field in capture.TELNET_FIELDS}
+            reports["telnet"], rows = capture.telnet_evidence(
+                capture.export_rows(binary, captures["telnet"], fields), selected_stream)
+            reports["telnet"]["capture"] = captures["telnet"].name
+            issues.extend(reports["telnet"]["missing"])
+            capture.write_csv(output / "telnet-tcp.csv", rows, list(rows[0]))
+        except ANALYSIS_ERRORS as exc:
+            issues.append(str(exc))
+
+    app_inputs = [captures[key] for key in ("dns", "client") if key in captures]
+    if binary and app_inputs:
+        try:
+            fields = capture.app_field_names(binary)
+        except ANALYSIS_ERRORS as exc:
+            issues.append(f"应用层字段无法读取，{exc}")
+        else:
+            for path in app_inputs:
+                try:
+                    status, observed = capture.application_evidence(capture.export_rows(binary, path, fields))
+                except ANALYSIS_ERRORS as exc:
+                    issues.append(f"{path.name} 分析失败，{exc}")
+                    continue
+                reports["applications"].append({"capture": path.name, **status})
+                events.extend({"抓包": path.name, **item} for item in observed)
+            capture.write_csv(output / "applications.csv", events, ("抓包", "事件", *capture.APP_FIELDS))
+    issues.extend(capture.missing_application_evidence(reports["applications"]))
+
+    for kind in ("http", "ftp"):
+        actual = manifest.get(f"download.{kind}")
+        server = manifest.get(f"server.{kind}")
+        if actual and server:
+            same = actual["sha256"] == server["sha256"]
+            reports["downloads"][kind] = {"sha256_match": same, "bytes": actual["bytes"], "sha256": actual["sha256"]}
+            if kind == "ftp" and not same:
+                issues.append("FTP Binary 下载文件的 SHA-256 与服务器文件不一致")
+    return reports, issues
