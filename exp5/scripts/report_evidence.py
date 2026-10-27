@@ -176,3 +176,33 @@ def analyze_captures(output, manifest, tshark, selected_stream):
             if kind == "ftp" and not same:
                 issues.append("FTP Binary 下载文件的 SHA-256 与服务器文件不一致")
     return reports, issues
+
+
+def collect(project, tshark=None, selected_stream=None, *, captures=None):
+    files, missing = collect_files(project, captures=captures)
+    if not any(role.startswith(("capture.", "figure.", "download.")) for role in files):
+        raise ValueError("当前批次的抓包、现场截图和下载文件仍待采集。")
+
+    moment = datetime.now().astimezone()
+    output = project.parent / "records" / moment.strftime("报告素材-%Y%m%d-%H%M%S-%f")
+    ignored_output(output)
+    output.mkdir(parents=True, exist_ok=False)
+    try:
+        manifest = archive_files(project, files, output)
+        analysis, issues = analyze_captures(output, manifest, tshark, selected_stream)
+    except (OSError, ValueError) as exc:
+        (output / "归档错误.txt").write_text(str(exc) + "\n", encoding="utf-8")
+        raise RuntimeError(f"素材归档中止，保留已复制文件及诊断于 {output}。") from exc
+
+    missing.extend(issues)
+    summary = {"collected_at": moment.isoformat(timespec="seconds"), "batch": project.parent.name,
+               "status": "evidence_pending" if missing else "ready_for_report",
+               "files": manifest, "analysis": analysis, "missing": missing}
+    (output / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    note = ["# 实验五报告素材", "", f"批次 `{summary['batch']}`，归档于 {summary['collected_at']}。",
+            "", "## 待补项", ""]
+    note += [f"- {item}" for item in missing] if missing else ["协议与文件核验通过，现场截图供复核。"]
+    note += ["", "## 文件", ""] + [f"- `{item['path']}`" for item in manifest.values()]
+    note += ["", "协议记录见本目录的 CSV 和 summary.json。"]
+    (output / "报告素材.md").write_text("\n".join(note) + "\n", encoding="utf-8")
+    return output, summary
