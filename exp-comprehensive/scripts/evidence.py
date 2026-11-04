@@ -64,6 +64,22 @@ def verified_pings(package):
     return verified
 
 
+def verified_dns(dns):
+    if not isinstance(dns, dict) or dns.get("ip") != lab.DNS_IP or dns.get("port") != 53:
+        return False
+    records = dns.get("records")
+    if not isinstance(records, list):
+        return False
+    addresses = set()
+    for row in records:
+        if not isinstance(row, list) or len(row) != 2 or not all(isinstance(v, str) for v in row):
+            return False
+        name, address = row
+        if name.casefold().rstrip(".") == lab.DOMAIN:
+            addresses.add(address)
+    return addresses == {lab.ENDPOINTS["WWW"][0]}
+
+
 def summarize(project, package):
     package = checked_batch(project, package)
     routes = verified_routes(package)
@@ -73,9 +89,7 @@ def summarize(project, package):
         f"Client1 ping {target}" for target in lab.PING_TARGETS if not pings.get(target, {}).get("received")
     )
     servers = read_json(package / "server-results.json", {})
-    dns = servers.get("dns", {})
-    if ([lab.DOMAIN, lab.ENDPOINTS["WWW"][0]] not in dns.get("records", [])
-            or dns.get("ip") != lab.DNS_IP or dns.get("port") != 53):
+    if not verified_dns(servers.get("dns")):
         pending.append("DNS 主机记录与端口回读")
     www = servers.get("www", {})
     if any(www.get(key) != value for key, value in (
