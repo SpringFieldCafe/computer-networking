@@ -48,12 +48,16 @@ def verified_pings(package):
             continue
         snapshot = read_json(metadata, {})
         raw = snapshot.get("raw_text", "")
+        command = f"ping {target} -c 4 -w 1000"
         if (snapshot.get("status") != "completed" or snapshot.get("boundary_verified") is not True
-                or snapshot.get("command") != f"ping {target} -c 4 -w 1000" or not raw):
+                or snapshot.get("command") != command or not raw):
             continue
         before, after = snapshot.get("before_text"), snapshot.get("after_text")
         if (not isinstance(before, str) or not isinstance(after, str) or not after.startswith(before)
                 or raw != after[len(before):]):
+            continue
+        echo = raw.lstrip().partition("\n")[0].removeprefix("PC>").strip()
+        if echo != command:
             continue
         transcript = f"=== BEFORE (原文) ===\n{before}\n=== AFTER (原文) ===\n{after}"
         if raw_file.read_bytes() != transcript.encode("utf-8"):
