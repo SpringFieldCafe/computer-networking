@@ -1,8 +1,12 @@
 """用已核验的实验五素材填写本地 Word 工作稿的副本。"""
 
 import csv
+from io import BytesIO
+from pathlib import Path
+import re
 
 import transport_lab as lab
+from report_evidence import ignored_output
 
 from docx import Document
 from docx.enum.text import WD_ALIGN_PARAGRAPH
@@ -134,3 +138,23 @@ def fill(draft, package, summary):
               f"WWW 和 FTP 域名分别解析为 {www['address']} 和 {alias['address']}。"
               "HTTP 返回 200，FTP 在控制连接上返回 226，保存文件与服务器文件的哈希一致。")
     return document
+
+
+def save_completed(draft, package, summary):
+    document = fill(draft, package, summary)
+    name = re.fullmatch(r"学生姓名[：:]\s*(.+?)\s*", one_paragraph(document, "学生姓名").text)
+    student_id = next((m for paragraph in document.paragraphs[:25]
+                       if (m := re.fullmatch(r"学\s*号[：:]\s*(\d{8,})\s*", paragraph.text))), None)
+    if not name or not student_id or re.search(r'[<>:"/\\|?*]', name[1]):
+        raise ValueError("请核对工作稿封面上的姓名和学号。")
+
+    ignored_output(lab.LOCAL)
+    output = Path(lab.LOCAL) / f"实验5-{student_id[1]}-{name[1]}.docx"
+    content = BytesIO()
+    document.save(content)
+    try:
+        with output.open("xb") as stream:
+            stream.write(content.getbuffer())
+    except FileExistsError:
+        raise ValueError("本地已有同名报告。本轮新素材已保留，请先核对现有报告。") from None
+    return output
