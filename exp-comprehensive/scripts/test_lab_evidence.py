@@ -74,3 +74,33 @@ class LabEvidenceTests(unittest.TestCase):
         pings = evidence.verified_pings(self.package)
         self.assertEqual(set(pings), set(lab.PING_TARGETS))
         self.assertEqual(pings[lab.DOMAIN]["statistics_ip"], lab.ENDPOINTS["WWW"][0])
+
+    def test_damaged_snapshot_does_not_discard_other_targets(self):
+        first, second = lab.PING_TARGETS[:2]
+        rows = [self.ping_record(target, f"ping {target} -c 4 -w 1000") for target in (first, second)]
+        self.write_json("client1-results.json", rows)
+        damaged = Path(rows[0]["raw_file"]).with_suffix(".json")
+        damaged.write_bytes(b'{"status":')
+        result = evidence.summarize(self.project, self.package)
+        self.assertEqual(set(result["pings"]), {second})
+        self.assertTrue(any(str(damaged) in item for item in result["pending"]))
+        self.assertIn(f"Client1 ping {first}", result["pending"])
+        self.assertNotIn(f"Client1 ping {second}", result["pending"])
+        self.assertEqual(damaged.read_bytes(), b'{"status":')
+
+    def test_invalid_record_shapes_remain_pending(self):
+        for clients, servers in [(None, []), ([None, {"target": []}], {"www": None})]:
+            with self.subTest(clients=clients):
+                self.write_json("client1-results.json", clients)
+                self.write_json("server-results.json", servers)
+                result = evidence.summarize(self.project, self.package)
+                self.assertFalse(result["pings"])
+                self.assertTrue(any(item.startswith("WWW") for item in result["pending"]))
+
+    def test_windows_bom_in_service_records(self):
+        path = self.package / "server-results.json"
+        www = {"ip": lab.ENDPOINTS["WWW"][0], "port": 80, "file": lab.HTTP_FILE}
+        path.write_text(json.dumps({"www": www}), encoding="utf-8-sig")
+        result = evidence.summarize(self.project, self.package)
+        self.assertFalse(any(item.startswith("WWW") for item in result["pending"]))
+        self.assertTrue(any(item.startswith("DNS") for item in result["pending"]))

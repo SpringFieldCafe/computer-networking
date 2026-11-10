@@ -22,9 +22,18 @@ python exp-comprehensive/scripts/assistant.py finish
 python exp-comprehensive/scripts/assistant.py verify
 ```
 
-`finish` 核对原始 HTTP 200 回显和下载文件的 SHA-256。默认选择最近一份具备完整回显的待核对批次，也可用 `--records` 选择指定批次。
-`verify` 结合 Console 原文和同批文件复核路由、Client1 应答及 Client2 下载，并列出缺项。
+`finish` 要求本次 HTTP 回显只含一条状态行且状态码为 200。服务端文件和下载文件的 SHA-256 必须一致，已有的归档哈希也要逐一匹配。默认选择最近一份具备完整回显的待核对批次，也可用 `--records` 选择指定批次。
+
+`verify` 结合 Console 原文和同批文件复核路由、Client1 应答及 Client2 下载。它会核对 ping 命令中的目标和次数，并检查 DNS 中同一域名是否指向了不同地址。遇到损坏的 Client1 快照时，助手列出文件路径和待补项，继续检查其余目标。
 
 RIP 采集中断时，已回读的条目留在本批 `router-results.json`。可运行 `routers` 创建新采集批次，或用 `stations --records <本轮记录目录>` 接续应用部分。两台路由器的启动配置均经回读确认时，`save-routers` 返回成功。
 
 课程原件、报告、现场截图、原始 Console 回显和下载文件保存在本地忽略目录。
+
+## 运行离线测试
+
+在仓库根目录运行以下命令。测试使用临时目录和模拟回显，无需启动 eNSP。
+
+```powershell
+python -B -X utf8 -m unittest discover -s exp-comprehensive/scripts
+```
