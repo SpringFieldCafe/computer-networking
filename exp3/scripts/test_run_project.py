@@ -8,6 +8,10 @@ from unittest.mock import patch
 import run_project as r
 from lab_spec import EXPERIMENTS
 from prepare_topology import generate_bundle
+from prepare_topology import read_topology, SAVED_PC_DEFAULTS
+from lab_spec import TOPOLOGY_FILES
+import hashlib
+import xml.etree.ElementTree as ET
 
 
 def protocol_summary():
@@ -181,6 +185,57 @@ class Harness:
 
 
 class RunnerTests(unittest.TestCase):
+    def test_both_projects_run_after_ensp_style_unicode_resave(self):
+        for part in ('part1', 'part2'):
+            with self.subTest(part=part):
+                h = self.harness(part)
+                path = h.bundle/TOPOLOGY_FILES[part]
+                manifest_path = h.bundle/'manifest.json'
+                original_manifest = manifest_path.read_bytes()
+                original_hash = hashlib.sha256(path.read_bytes()).hexdigest()
+                tree = read_topology(path)
+                for dev in tree.findall('./devices/dev'):
+                    if dev.get('model') == 'PC':
+                        dev.set('settings', dev.get('settings')+' '+' '.join('-'+k+' '+v for k,v in SAVED_PC_DEFAULTS.items()))
+                    dev.attrib.update({'cx': '123.000000', 'edit_left': '150'})
+                devices = tree.find('devices')
+                devices[:] = list(reversed(list(devices)))
+                data = '<?xml version="1.0" encoding="UNICODE"?>\n'+ET.tostring(tree, encoding='unicode')
+                path.write_bytes(data.encode('utf-16'))
+                self.assertNotEqual(original_hash, hashlib.sha256(path.read_bytes()).hexdigest())
+                runner = h.runner()
+                runner.run()
+                self.assertEqual(runner.record['status'], 'completed')
+                self.assertEqual(len(h.pings()), 6)
+                self.assertEqual(manifest_path.read_bytes(), original_manifest)
+
+    def test_second_project_rejects_changed_critical_details_before_configuration(self):
+        h = self.harness('part2')
+        path = h.bundle/TOPOLOGY_FILES['part2']
+        original = path.read_bytes()
+        for change in ('gateway', 'mask', 'mac', 'id', 'console', 'link', 'active_multicast'):
+            with self.subTest(change=change):
+                path.write_bytes(original)
+                tree = read_topology(path)
+                nodes = {d.get('name'):d for d in tree.findall('./devices/dev')}
+                if change in ('gateway', 'mask', 'mac'):
+                    values = {'gateway': ('192.168.100.254', '192.168.100.253'),
+                              'mask': ('255.255.255.0', '255.255.0.0'),
+                              'mac': ('02-00-00-03-02-01', '02-00-00-03-02-99')}
+                    before, after = values[change]
+                    nodes['PC1'].set('settings', nodes['PC1'].get('settings').replace(before, after))
+                elif change == 'id':
+                    nodes['S1'].set('id', 'WRONG-BATCH-ID')
+                elif change == 'console':
+                    nodes['S1'].set('com_port', '2209')
+                elif change == 'link':
+                    tree.find('./lines/line/interfacePair').set('srcIndex', '4')
+                else:
+                    nodes['PC1'].set('settings', nodes['PC1'].get('settings')+' -simpc_group_num 1')
+                path.write_bytes(ET.tostring(tree, encoding='utf-8', xml_declaration=True))
+                with self.assertRaises(ValueError):
+                    h.runner()
+                self.assertEqual(h.events, [])
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
