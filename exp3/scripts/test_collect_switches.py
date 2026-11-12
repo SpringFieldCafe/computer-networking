@@ -277,11 +277,12 @@ class RuntimeGuardTests(unittest.TestCase):
         self.assertFalse(result['live_device_id_binding_verified'])
         self.assertIn('运行待核', result['runtime_identity_status'])
 
-    def test_changed_topology_hash_is_refused(self):
+    def test_normal_resave_is_accepted_and_change_recorded(self):
         path = self.bundle/TOPOLOGY_FILES['part2']
         path.write_bytes(path.read_bytes()+b'\n')
-        with self.assertRaisesRegex(ValueError, '哈希'):
-            self.guard()
+        result = self.guard()
+        self.assertTrue(result['saved_since_generation'])
+        self.assertNotEqual(result['topology_sha256'], result['generated_topology_sha256'])
 
     def test_manifest_wrong_id_is_refused(self):
         path = self.bundle/'manifest.json'

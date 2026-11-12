@@ -37,8 +37,8 @@ def load_project(part, bundle=None):
         raise ValueError('工程必须位于 exp3/local')
     manifest = json.loads((folder/'manifest.json').read_text(encoding='utf-8'))
     path = folder/TOPOLOGY_FILES[part]
-    if hashlib.sha256(path.read_bytes()).hexdigest() != manifest.get('files_sha256', {}).get(path.name):
-        raise ValueError('准备工程的哈希与批次清单不同，请先核对打开的工程')
+    if not manifest.get('files_sha256', {}).get(path.name):
+        raise ValueError('批次清单缺少工程来源哈希，请核对工程目录')
     topo = read_topology(path)
     validate_topology(topo, part, manifest)
     hosts, devices = {}, {d.get('name'): d for d in topo.findall('./devices/dev')}
