@@ -99,7 +99,7 @@ def status():
         if runs:
             from run_project import STATUS_LABELS
             record = json.loads(runs[-1].read_text(encoding='utf-8'))
-            mode = '准备检查' if record.get('operation') == 'preflight_only' else '自动运行'
+            mode = {'preflight_only': '准备检查', 'continuation_inspection': '接续检查'}.get(record.get('operation'), '自动运行')
             state = STATUS_LABELS.get(record['status'], record['status'])
             print(f'{label}最近一轮{mode}：{state}，自动ping记录{len(record.get("pings", []))}组；{runs[-1].parent}')
     print('以下是理论预期；配置回读、证据文件及通信结果分别记录。')
@@ -168,7 +168,10 @@ def main(argv=None):
     automatic.add_argument('part', choices=('part1', 'part2'))
     automatic.add_argument('--bundle', type=Path)
     automatic.add_argument('--capture-map', type=Path)
-    automatic.add_argument('--check', action='store_true')
+    checking = automatic.add_mutually_exclusive_group()
+    checking.add_argument('--check', action='store_true')
+    checking.add_argument('--inspect', action='store_true')
+    automatic.add_argument('--repeat-current', action='store_true')
     automatic.add_argument('--plan', action='store_true')
     confirmation = sub.add_parser('confirm-ports', help='记录已确认的 Ethernet 接口名称及依据')
     confirmation.add_argument('--note', required=True)
@@ -195,6 +198,10 @@ def main(argv=None):
                     options += ['--'+option.replace('_', '-'), str(getattr(args, option))]
             if args.check:
                 options.append('--check')
+            if args.inspect:
+                options.append('--inspect')
+            if args.repeat_current:
+                options.append('--repeat-current')
             if args.plan:
                 options.append('--plan')
             return run_project(options)

@@ -22,6 +22,8 @@ import tempfile
 import time
 import uuid
 
+from capture_identity import identify_link
+
 ROOT = Path(__file__).resolve().parents[2]
 PCAP_MAGIC = {b"\xd4\xc3\xb2\xa1": ("<", 10**6), b"\xa1\xb2\xc3\xd4": (">", 10**6),
               b"\x4d\x3c\xb2\xa1": ("<", 10**9), b"\xa1\xb2\x3c\x4d": (">", 10**9)}
@@ -461,14 +463,30 @@ def discover_candidates(processes=None, temp_dir=None):
         interface = command_option(command, "-i") or command_option(parent_command, "-i")
         direct = command_option(command, "-w")
         paths = [Path(direct)] if direct and Path(direct).is_absolute() and not direct.startswith("\\\\.\\pipe\\") else []
-        paths.extend(p for p in files if re.fullmatch(r"wireshark.*a" + str(pid), p.name, re.I))
+        # Wireshark 1.4 会把不足五位的 PID 补零，如 4960 -> a04960。
+        paths.extend(p for p in files
+                     if (match := re.fullmatch(r"wireshark.*a(\d+)", p.name, re.I))
+                     and int(match[1]) == pid)
         for path in dict.fromkeys(paths):
             if path.is_file():
+                controller = {}
+                current = helper
+                seen = set()
+                for _ in range(8):
+                    parent_id = int(current.get("ParentProcessId", current.get("parent_pid", 0)))
+                    current = by_pid.get(parent_id, {})
+                    if not current or parent_id in seen:
+                        break
+                    seen.add(parent_id)
+                    if str(current.get("Name", current.get("name", ""))).lower() == "ensp_client.exe":
+                        controller = current
+                        break
                 result.append({"path": str(path.resolve()), "pid": pid, "interface": interface,
                                **interface_metadata(interface),
                                "started_at": process.get("started_at"),
                                "capture_helper_pid": helper.get("ProcessId", helper.get("pid")),
                                "capture_helper_started_at": helper.get("started_at"),
+                               "controller_pid": controller.get("ProcessId", controller.get("pid")),
                                "capture_ancestry": ancestry,
                                "parent_pid": int(process.get("ParentProcessId", process.get("parent_pid", 0))),
                                "identity_basis": "活动dumpcap PID与-w或Wireshark临时文件PID关联"})
@@ -514,7 +532,8 @@ def _interface_matches(candidate, metadata, topology_id):
 class CaptureSession:
     def __init__(self, required_links, hosts, output_dir, *, mapping=None, topology_id=None,
                  link_metadata=None, candidates=None, process_provider=None, retry_seconds=1.0,
-                 kind="实测抓包", require_active=False):
+                 kind="实测抓包", require_active=False, automatic_identity=False,
+                 controller_pid=None, activity_wait=2.6):
         self.required_links = tuple(required_links)
         if not self.required_links or len(set(self.required_links)) != len(self.required_links):
             raise ValueError("required_links 须为非空且不重复的链路名列表。")
@@ -531,6 +550,97 @@ class CaptureSession:
         self.last_checkpoint = None
         self._privacy_checked = False
         self._last_processes = None
+        self.automatic_identity = automatic_identity
+        self.controller_pid = controller_pid
+        self.activity_wait = max(0, activity_wait)
+        self._auto_seen = {}
+        self._identified_candidates = {}
+
+    def _remember_binding(self, link, candidate):
+        previous = self.mapping.get(link, {})
+        source = {**candidate, "link": link}
+        if isinstance(previous, dict):
+            trace = list(previous.get("previous_captures", []))
+            keys = ("path", "pid", "started_at")
+            if all(previous.get(k) for k in keys) and any(previous.get(k) != source.get(k) for k in keys):
+                trace.append({k: previous[k] for k in keys})
+            if trace:
+                source["previous_captures"] = [dict(v) for i, v in enumerate(trace) if v not in trace[:i]]
+        self.mapping[link] = source
+        return source
+
+    def _automatic_sources(self, candidates):
+        """只读eNSP捕获：实际桥/端口或接口定位后，比较原字节追加判断活动性。"""
+        snapshots, reasons = {}, {}
+        for candidate in candidates:
+            if (not candidate.get("capture_helper_pid") or not candidate.get("started_at")
+                    or self.controller_pid and candidate.get("controller_pid") not in (None, self.controller_pid)):
+                continue
+            explicit = [link for link in self.required_links if _interface_matches(
+                candidate, self.link_metadata.get(link, {}), self.topology_id)]
+            if not explicit and not any(e.get("bridge_mac") for info in self.link_metadata.values()
+                                        for e in info.get("endpoints", [])):
+                continue
+            try:
+                parsed, identity, _ = self._snapshot(candidate, require_complete=False)
+                bpdu_link = identify_link(parsed.frames, self.link_metadata)
+                if len(explicit) == 1 and bpdu_link not in (None, explicit[0]):
+                    continue
+                link = explicit[0] if len(explicit) == 1 else bpdu_link
+                if link not in self.required_links:
+                    continue
+                basis = "接口元数据" if explicit else "实际桥MAC及BPDU发送端口"
+                token = (candidate.get("pid"), candidate.get("started_at"), _path_key(candidate["path"]))
+                snapshots[token] = (candidate, link, parsed, identity, basis)
+            except (CaptureError, OSError) as exc:
+                reasons[candidate.get("path", "")] = str(exc)
+
+        def appended(before, parsed, identity):
+            return bool(before and before["identity"] == identity and parsed.complete_end > before["size"]
+                        and len(parsed.frames) > before["frames"]
+                        and sha256(parsed.data[:before["size"]]) == before["sha256"])
+
+        active = {}
+        for token, (_, _, parsed, identity, _) in snapshots.items():
+            active[token] = appended(self._auto_seen.get(token), parsed, identity)
+        # 所有候选一起等一个BPDU周期，不按链路分别等待。
+        active_links = {snapshots[token][1] for token, flag in active.items() if flag}
+        waiting = {token for token, flag in active.items() if not flag and snapshots[token][1] not in active_links}
+        if waiting:
+            time.sleep(self.activity_wait)
+            for token, (candidate, link, before, identity, basis) in list(snapshots.items()):
+                if token not in waiting:
+                    continue
+                try:
+                    parsed, current_id, _ = self._snapshot(candidate, require_complete=False)
+                    old = {"identity": identity, "size": before.complete_end, "frames": len(before.frames),
+                           "sha256": sha256(before.data[:before.complete_end])}
+                    active[token] = appended(old, parsed, current_id)
+                    snapshots[token] = (candidate, link, parsed, current_id, basis)
+                except (CaptureError, OSError) as exc:
+                    reasons[candidate["path"]] = str(exc)
+            live = {(c.get('pid'), c.get('started_at'), _path_key(c['path'])) for c in self._candidate_snapshot()}
+            for token in active:
+                active[token] = active[token] and token in live
+        grouped, identified = defaultdict(list), defaultdict(list)
+        for token, (candidate, link, parsed, identity, basis) in snapshots.items():
+            identified[link].append({**candidate, 'identity_basis': basis})
+            self._auto_seen[token] = {"identity": identity, "size": parsed.complete_end,
+                                      "frames": len(parsed.frames),
+                                      "sha256": sha256(parsed.data[:parsed.complete_end])}
+            if active[token]:
+                grouped[link].append({**candidate, "identity_basis": basis+"，且原始完整帧持续追加",
+                                      "activity_checked_at": now()})
+        self._identified_candidates = dict(identified)
+        chosen = {}
+        for link, matches in grouped.items():
+            previous = self.mapping.get(link, {})
+            previous = previous if isinstance(previous, dict) else {}
+            same = [c for c in matches if all(c.get(k) == previous.get(k) for k in ("path", "pid", "started_at"))]
+            # 多份均已定位同一物理边：优先持续写入的现绑定，否则选最新活动捕获。
+            candidate = same[0] if same else max(matches, key=lambda c: (c.get("started_at", ""), c.get("pid", 0)))
+            chosen[link] = self._remember_binding(link, candidate)
+        return chosen, reasons
 
     def _candidate_snapshot(self):
         if self.candidates is not None:
@@ -569,6 +679,15 @@ class CaptureSession:
         except (CaptureError, OSError, ValueError, subprocess.SubprocessError) as exc:
             candidates, discovery_error = [], str(exc)
         chosen, missing, ambiguities = {}, [], {}
+        if self.automatic_identity:
+            chosen, reasons = self._automatic_sources(candidates)
+            missing = [link for link in self.required_links if link not in chosen]
+            self.sources = chosen
+            return {"status": "needs_input" if missing else "ready", "missing": missing,
+                    "needs_input": bool(missing), "captures": list(chosen.values()), "candidates": candidates,
+                    "ambiguities": {}, "identity_errors": reasons,
+                    "instruction": "现有捕获按实际桥/端口和新增完整帧自动核对；未定位或停止写入的链路需按提示重新开始抓包。",
+                    **({"discovery_error": discovery_error} if discovery_error else {})}
         for link in self.required_links:
             if self.mapping.get(link):
                 value = self.mapping[link]
@@ -630,12 +749,14 @@ class CaptureSession:
             result["instruction"] = "请一次填写所有缺失链路的文件路径；若已知命名管道，也可提供接口与链路的准确对应。"
         return result
 
-    def enroll_missing(self, timeout=90, progress=print, *, poll_interval=.2, settle_seconds=.6):
-        """逐条提示用户在eNSP开始抓包，自动关联提示后唯一新捕获；不点GUI。
+    def enroll_missing(self, timeout=90, progress=print, *, poll_interval=.2, settle_seconds=.6,
+                       input_fn=None):
+        """先确认已有捕获，再逐条提示开始抓包；不点GUI。
 
         本机eNSP的IP_Capture.exe以 `wireshark.exe -k -i -` 喂入匿名管道，
         命令行本身没有链路名。这里通过用户按指定链路执行的唯一新启动动作
-        建立明确映射；旧未知抓包保持原样，两个并发新启动直接停止绑定。
+        建立明确映射；提供 input_fn 时可由用户确认已有匿名捕获的链路。
+        两个并发新启动直接停止绑定。
         timeout 为每条链路等待秒数。进程父链、出生时刻及基线均归档到local。
         """
         if timeout <= 0 or poll_interval <= 0 or settle_seconds < 0:
@@ -661,20 +782,82 @@ class CaptureSession:
             return result
 
         for link in list(discovery["missing"]):
+            if self.automatic_identity and link in self.sources:
+                continue
             try:
                 baseline = self._candidate_snapshot()
             except (CaptureError, OSError, ValueError, subprocess.SubprocessError) as exc:
                 return finish("读取抓包基线失败：" + str(exc))
             baseline_pids = self._active_pids(baseline)
+            # 匿名管道不携带接口名，已有捕获由用户明确确认链路，不能按数量猜测。
+            used = {_path_key(source["path"]) for source in self.sources.values()}
+            available = list({_path_key(c["path"]): c for c in baseline
+                              if c.get("capture_helper_pid") and c.get("started_at")
+                              and c.get("pid") in baseline_pids
+                              and _path_key(c["path"]) not in used}.values())
+            if input_fn is not None and available:
+                progress("下面是本轮尚未分配的抓包窗口；每轮从1重新编号，不是PC编号。")
+                progress(f"发现已开启的 eNSP 抓包；请为 {link} 选择对应窗口（核对 Wireshark 捕获文件名，勿按列表顺序猜测）：")
+                for index, candidate in enumerate(available, 1):
+                    progress(f"{index}：PID {candidate['pid']}，启动于 {candidate['started_at']}，文件 {candidate['path']}")
+                answer = input_fn(f"为 {link} 选择上面本轮列出的窗口编号（1～{len(available)}，不是PC编号）；输入0等待新抓包：").strip()
+                while not answer.isdecimal() or not 0 <= int(answer) <= len(available):
+                    answer = input_fn(f"请输入 0～{len(available)} 的编号：").strip()
+                if int(answer):
+                    candidate = dict(available[int(answer)-1])
+                    confirmed_at = now()
+                    candidate.update(link=link, enrollment_path=str(journal_path),
+                                     confirmed_at=confirmed_at,
+                                     identity_basis="用户明确确认的已开启eNSP抓包与链路对应（PID、出生时间与父链已核对）")
+                    # 输入期间捕获可能退出或重启，重新核对身份后才读取文件。
+                    current = self._candidate_snapshot()
+                    if not any(c.get("pid") == candidate["pid"]
+                               and c.get("started_at") == candidate["started_at"]
+                               and _path_key(c["path"]) == _path_key(candidate["path"])
+                               and c.get("capture_helper_pid") == candidate["capture_helper_pid"]
+                               for c in current):
+                        return finish(f"{link} 选中的抓包已退出或变化，请重新运行并选择当前抓包。")
+                    try:
+                        parsed, identity, stat = self._snapshot(candidate, require_complete=False)
+                        self._archive(candidate, parsed, identity, stat)
+                    except (CaptureError, OSError) as exc:
+                        return finish(f"{link} 已开启抓包尚不可用：{exc}")
+                    candidate = self._remember_binding(link, candidate)
+                    self.sources[link] = candidate
+                    journal["steps"].append({"link": link, "status": "bound_existing",
+                                             "candidate": candidate, "bound_at": confirmed_at})
+                    write_json(journal_path, journal)
+                    progress(f"已接入 {link} 的现有抓包，无需重新开启。")
+                    continue
             prompted_at = now()
             step = {"link": link, "prompted_at": prompted_at, "baseline_pids": sorted(baseline_pids),
                     "baseline_paths": [c["path"] for c in baseline], "status": "waiting"}
+            preserved = []
+            if self.automatic_identity:
+                for candidate in self._identified_candidates.get(link, []):
+                    try:
+                        parsed, identity, stat = self._snapshot(candidate, require_complete=False)
+                        preserved.append(self._archive(candidate, parsed, identity, stat))
+                    except (CaptureError, OSError) as exc:
+                        return finish(f'{link} 旧捕获另存失败，已停止，保留原窗口：{exc}')
+                step['preserved_previous_captures'] = preserved
             journal["steps"].append(step)
             write_json(journal_path, journal)
-            progress(f"现在请在 eNSP 中右键链路 {link} 开始抓包（只启动这一条，助手自动识别，无需保存或按回车）。")
+            if preserved:
+                progress(f'链路 {link} 的旧捕获已另存。请在eNSP对这条连线停止抓包后再开始抓包；只操作这一条，助手自动接入。')
+            else:
+                progress(f"现在请在 eNSP 中右键链路 {link} 开始抓包（只启动这一条，助手自动识别，无需保存或按回车）。")
             deadline, stable_pid, stable_since = time.monotonic() + timeout, None, None
             accepted = False
             while time.monotonic() < deadline:
+                if self.automatic_identity:
+                    self.discover()
+                    if link in self.sources:
+                        step.update(status="bound_automatically", candidate=self.sources[link], bound_at=now())
+                        write_json(journal_path, journal)
+                        progress(f"已自动核对并接入 {link}。")
+                        accepted = True
+                        break
                 try:
                     current = self._candidate_snapshot()
                 except (CaptureError, OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -682,6 +865,9 @@ class CaptureSession:
                 new_pids = self._active_pids(current) - baseline_pids
                 step["observed_new_pids"] = sorted(new_pids)
                 if len(new_pids) > 1:
+                    if self.automatic_identity:
+                        time.sleep(poll_interval)
+                        continue
                     step["status"] = "ambiguous"
                     return finish(f"{link} 提示后同时出现多个新抓包进程，已停止自动绑定；请明确对应文件。")
                 if len(new_pids) == 1:
@@ -689,6 +875,9 @@ class CaptureSession:
                     matches = [c for c in current if c.get("pid") is not None and int(c["pid"]) == pid]
                     unique = {_path_key(c["path"]): c for c in matches}
                     if len(unique) > 1:
+                        if self.automatic_identity:
+                            time.sleep(poll_interval)
+                            continue
                         step["status"] = "ambiguous"
                         return finish(f"{link} 的新进程对应多份抓包文件，已停止自动绑定；请明确文件。")
                     if len(unique) == 1:
@@ -698,9 +887,15 @@ class CaptureSession:
                             born_after_prompt = datetime.fromisoformat(created).astimezone(timezone.utc) >= datetime.fromisoformat(prompted_at)
                         except (TypeError, ValueError):
                             born_after_prompt = False
-                        if not born_after_prompt or not candidate.get("capture_helper_pid"):
+                        wrong_controller = (self.automatic_identity and self.controller_pid
+                            and candidate.get('controller_pid') not in (None, self.controller_pid))
+                        if not born_after_prompt or not candidate.get("capture_helper_pid") or wrong_controller:
                             step["status"] = "unverified"
                             step["candidate"] = candidate
+                            if self.automatic_identity:
+                                # 等待指定工程的捕获，不读取新开的无关窗口。
+                                time.sleep(poll_interval)
+                                continue
                             return finish(f"{link} 新捕获的出生时刻或 eNSP IP_Capture 父链缺失，已停止自动绑定；请明确对应文件。")
                         if stable_pid != pid:
                             stable_pid, stable_since = pid, time.monotonic()
@@ -716,11 +911,16 @@ class CaptureSession:
                                 step["status"] = "invalid_capture"
                                 return finish(f"{link} 新抓包尚不可用：{exc}")
                             else:
+                                observed_link = identify_link(parsed.frames, self.link_metadata)
+                                if self.automatic_identity and observed_link not in (None, link):
+                                    return finish(f"新捕获实际属于 {observed_link}；请按提示为 {link} 开始抓包。")
                                 self._archive(candidate, parsed, identity, stat)
                                 # 只替换此次提示前缺失的映射；已验证活跃的链路保留。
                                 if link not in self.sources:
                                     step["previous_mapping"] = self.mapping.get(link)
-                                    self.mapping[link] = candidate
+                                    candidate = self._remember_binding(link, candidate)
+                                # 立即排除本次已绑定窗口，避免下一条链路再次把它列为候选。
+                                self.sources[link] = candidate
                                 step.update(status="bound", candidate=candidate, bound_at=now())
                                 write_json(journal_path, journal)
                                 progress(f"已关联 {link}（dumpcap PID {pid}）。")
@@ -731,7 +931,7 @@ class CaptureSession:
                 time.sleep(min(poll_interval, max(0, deadline - time.monotonic())))
             if not accepted:
                 step["status"] = "timeout"
-                return finish(f"等待 {link} 新抓包超时；已关联的链路保留。")
+                return finish(f"等待 {link} 新抓包超时；已关联的链路保留。可保持抓包运行，重新选择本工程自动核对。")
         return finish()
 
     def _snapshot(self, source, *, require_complete):

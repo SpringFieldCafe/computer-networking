@@ -172,10 +172,17 @@ def commands_for(stage, name):
     return commands + ['return']
 
 
+def normalize_console(text):
+    """仅清理解析用副本；Console 归档仍保留分页提示和原始回显。"""
+    text = ANSI.sub(b'', text.encode('utf-8')).decode('utf-8')
+    text = re.sub(r'\r+\n?', '\n', text)
+    return re.sub(r'(?i)[ \t]*-{2,}[ \t]*More[ \t]*-{2,}[ \t\x08]*', '\n', text)
+
+
 def interface_blocks(text):
     blocks = {}
     current = None
-    for line in text.splitlines():
+    for line in normalize_console(text).splitlines():
         match = re.fullmatch(r'interface\s+(\S+)', line.strip(), re.I)
         if match:
             current = match.group(1).lower()
@@ -209,6 +216,9 @@ def required_ports(stage, name):
 
 def verify_config(stage, name, config, ip_brief='', vlan_output=None):
     """核对设备回读的生效配置，默认 PVID=1；运行状态另列，便于排障。"""
+    config, ip_brief = normalize_console(config), normalize_console(ip_brief)
+    if vlan_output is not None:
+        vlan_output = normalize_console(vlan_output)
     blocks = interface_blocks(config)
     issues, warnings = [], []
     if not blocks:

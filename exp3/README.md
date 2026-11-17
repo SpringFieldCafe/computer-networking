@@ -19,7 +19,19 @@ python -X utf8 .\exp3\scripts\assistant.py check
 
 主菜单选 **7“完成第一个工程”** 或 **8“完成第二个工程”**。助手后台回读 PC 参数、执行有限次数的 ping、配置交换机、等待接口与 STP 就绪、采集表项，并填写本轮实测记录。若后台控件尚未就绪，按具体提示打开相应 PC 的命令行页；命令仍由脚本输入。
 
-抓包由用户按助手提示逐条开启，每条一次，保持运行即可。助手识别该提示后的唯一新增 eNSP 捕获进程，记录链路绑定，按阶段及单次 ping 自动分段、保存和分析，不需要逐次停止或另存。原始捕获与提取窗口分别归档，旧数据不覆盖。
+菜单7回读四台PC的IP、MAC、掩码和网关，仅由PC1发起配置前后三组ping。每组单独检查四条链路的ARP广播范围：默认阶段四条均应观察到，VLAN2阶段仅PC1/PC2链路应观察到；连通目标还需在源、目标链路取得ARP及ICMP请求/应答，并核对ICMP请求的标识符、序号、负载、MAC和TTL。关键报文缺项时停止后续配置，保留当前阶段供补采，不自动重发。
+
+菜单8同样回读四台PC的IP、MAC、掩码和网关。先配置S2/S3，采集PC1→PC2的失败测试，再配置S1 trunk与Vlanif，采集PC1→PC3、PC3→PC1、PC1→PC2、PC2→PC1、PC1→PC4五组测试，每组4次。每组按实际路径核对源/目标接入口及必要trunk的ICMP配对、ARP和双向MAC/TTL/VLAN变化；PC1与PC2经同一条S1-S2 trunk往返时，分别检查VLAN100、200两侧报文。路径之外的链路允许没有本次报文。
+
+两部分均另存本轮工程来源副本和 `collection-checklist.json`。其中 `automatic_status: complete` 表示四台PC参数、两阶段配置和发包后表项、六组测试、各路原包与字段分析已通过核对；第二部分检查三台交换机的回读与哈希、必要路径及同/跨VLAN ICMP和三类ARP配对。拓扑、配置页面及所需报文详情截图按本轮现场补拍清单人工核对，自动截图缺失单独列项。缺项时可用 `run part1 --repeat-current` 或 `run part2 --repeat-current` 补采当前阶段；早期阶段缺项保留在清单中。
+
+PC输入期间检测到Shift/Ctrl/Alt按下时，助手暂停输入，最多等待15秒，松开后继续同一条命令。等待期间输入行被改写或持续占键超时会停止；尚未提交的ping直接显示输入失败原因，不将其归为抓包缺项。继续采集时退出旧助手、重新打开入口并选择7；同一工程和活动抓包中的已核验测试会复用。
+
+抓包可以提前开启并保持运行。助手查询交换机的实际桥MAC，再用BPDU发送端口或明确接口元数据定位物理链路，并核对捕获进程出生时刻及原始完整帧持续追加情况，无需按窗口编号选择。同链路有多份捕获时优先保留仍在写入的现绑定；旧进程仍在而文件已停写时，自动改用该链路的活动捕获。尚未开启或无法确认的链路再逐条提示操作；需要重开时先另存已定位的旧捕获，再提示对具体连线停止并开始抓包。原始捕获与提取窗口分别归档，旧数据不覆盖。
+
+抓包延迟写入时，助手最多导出4次，沿用发包前的同一个检查点重读数据，保留各次快照；不会为此重发ping。阶段汇总窗口遇到换绑或文件变化时，可用各次已通过核验的独立测试窗口分析。单次测试的必要路径证据仍不齐时停止，具体链路、ARP或ICMP缺项写入本轮记录及 `capture-export-failure.json`。
+
+再次选择 7/8 时，助手先回读当前交换机的 VLAN、端口和 Vlanif，识别已到达的阶段。同一工程、同一eNSP进程中的历史测试，经命令原文、PC身份、配置记录、抓包哈希和必要路径实际帧重新核验后复用；捕获文件变化还须有可追溯的换绑记录。已符合本阶段要求的配置只读回读，继续余下测试。已进入后续阶段但缺少早期证据时，保留缺项。软件更新后退出旧助手并重新启动，eNSP 和已有抓包可保持开启。
 
 命令行也可查看计划，或在与 eNSP 匹配的权限下运行：
 
@@ -27,7 +39,10 @@ python -X utf8 .\exp3\scripts\assistant.py check
 python -X utf8 .\exp3\scripts\assistant.py run part1 --plan
 python -X utf8 .\exp3\scripts\assistant.py run part1
 python -X utf8 .\exp3\scripts\assistant.py run part2
+python -X utf8 .\exp3\scripts\assistant.py run part2 --inspect
 ```
+
+`--inspect` 只读查看已有状态和接续位置，不向 PC 发命令。需要为当前配置阶段重新采集流量时，使用 `run part2 --repeat-current`（第一部分相应改为 `part1`）；补采另存新一轮，保留较早阶段的有效证据。现场截图单独补拍。
 
 本轮原始 PC 输出、参数、真实控件截图、各阶段交换机回读、抓包、数据表与诊断保存在 `local/runs/批次-部分/`。抓包的字段分析另存到本地 `analysis/`。截图、ARP/ICMP 或逐帧证据缺失时保持待补状态；错误或超时停止后续操作，不自动重发 ping。Word 报告在证据齐备后另填模板副本。
 
@@ -66,6 +81,10 @@ python -X utf8 .\exp3\scripts\collect_switches.py --stage part2-routing
 | `scripts/analyze_capture.py` | 离线提取 Ethernet、802.1Q、ARP、IPv4、ICMP 字段及请求应答 |
 | `scripts/assistant.py` | 菜单入口与证据归档 |
 | `scripts/run_project.py` | 两个完整工程的自动运行、实测表填写与逐帧证据对照 |
+| `scripts/continuation.py` | 当前阶段识别、历史原文与原包核验、接续证据选择 |
+| `scripts/part1_evidence.py` | 第一部分四观察点ARP广播范围、端点ARP/ICMP配对及二层转发核对 |
+| `scripts/part2_evidence.py` | 第二部分必要路径、双向MAC/TTL/VLAN及端点/网关ARP核对 |
+| `scripts/capture_identity.py` | 实际桥MAC和BPDU发送端口的链路识别 |
 | `scripts/pc_console.py` | PC 后台控件输入、身份/参数回读、有限 ping、ARP清理与真实控件截图 |
 | `scripts/capture_workflow.py` | 活动抓包绑定、阶段检查点、原始归档与 PCAP/PCAPNG 分段 |
 | `scripts/launch_assistant.py` | 用户主动启动时核对并匹配 eNSP 权限 |

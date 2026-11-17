@@ -87,6 +87,23 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn('row2', c.read_prompt(sock, 0.02))
         self.assertEqual(sock.sent, [b' '])
 
+    def test_pager_does_not_hide_interface_or_vlan_and_raw_is_preserved(self):
+        original = default_config().replace('interface Ethernet0/0/12',
+            '  ---- More ----\x08\x08       interface Ethernet0/0/12')
+        raw = original.encode()+b'\r\n<S1>'
+        sock = FakeSocket([raw])
+        result = c.read_prompt(sock, .02)
+        self.assertIn('---- More ----', result)
+        self.assertEqual(sock.sent, [b' '])
+        self.assertTrue(c.verify_config('part1-default', 'S1', result)['configuration_ok'])
+        paged = '---- More ----  '+vlan2_config()
+        table = '---- More ----  2 common UT:Eth0/0/13(U)'
+        self.assertTrue(c.verify_config('part1-vlan2', 'S1', paged, vlan_output=table)['configuration_ok'])
+
+    def test_normalization_does_not_invent_a_missing_interface(self):
+        text = default_config().replace('interface Ethernet0/0/12\n#', '---- More ----  #')
+        self.assertFalse(c.verify_config('part1-default', 'S1', text)['configuration_ok'])
+
     def test_confirmation_not_answered(self):
         sock = FakeSocket([b'Change configuration? [Y/N]'])
         with self.assertRaises(c.ConsoleError):
