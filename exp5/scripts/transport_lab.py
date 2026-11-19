@@ -38,18 +38,21 @@ SLOTS = {
 }
 
 
-def app_settings(name, mac):
-    ip = APP_IP[name]
-    dns = APP_IP["DNS"] if name in ("Client", "PC1") else "0.0.0.0"
-    if name == "PC1":
-        settings = {"simpc_ip": ip, "simpc_mask": APP_MASK, "simpc_gateway": "0.0.0.0",
+def endpoint_settings(model, ip, mask, gateway, dns, mac):
+    if model == "PC":
+        settings = {"simpc_ip": ip, "simpc_mask": mask, "simpc_gateway": gateway,
                     "simpc_mac": mac, **dict(PC_DEFAULTS)}
         settings["simpc_dns1"] = dns
         return settings
     # Client/Server 进程的原生参数与 PC 的 simpc_* 参数不同。
-    return {"domain": "0", "eth": mac, "ipaddr": ip, "ipmask": APP_MASK, "gateway": "0.0.0.0",
+    return {"domain": "0", "eth": mac, "ipaddr": ip, "ipmask": mask, "gateway": gateway,
             "ipv6addr": "2000::2", "ipv6gateway": "2000::1", "prefixlen": "64",
             "ipv4dns": dns, "ipv6dns": "3000::1", "dnslist": "NULL"}
+
+
+def app_settings(name, mac):
+    dns = APP_IP["DNS"] if name in ("Client", "PC1") else "0.0.0.0"
+    return endpoint_settings(DEVICES[name][0], APP_IP[name], APP_MASK, "0.0.0.0", dns, mac)
 
 
 def router_commands(name):
