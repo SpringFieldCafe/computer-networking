@@ -1,0 +1,80 @@
+@startuml
+hide time-axis
+scale 20 as 82 pixels
+<style>
+root {
+  BackgroundColor #10141b
+  FontColor #e6edf5
+  FontName Microsoft YaHei
+  FontSize 16
+}
+title {
+  FontSize 22
+  FontStyle plain
+  Margin 14
+}
+caption {
+  FontColor #9baabb
+  FontSize 13
+}
+timingDiagram {
+  arrow {
+    LineThickness 1.8
+  }
+  .host {
+    LineColor #65758a
+  }
+  note {
+    BackgroundColor #1b2431
+    LineColor #394859
+    FontStyle plain
+    Padding 6
+  }
+}
+</style>
+
+title 第 3 题（4） TCP 确认丢失与超时重传
+caption 时间从左向右
+binary "主机 A" as A <<host>>
+concise " " as lossPoint
+binary "主机 B" as B <<host>>
+
+@0
+A is high
+lossPoint is {hidden}
+B is high
+
+' 时间坐标仅用于排版，表示事件先后。
+@6 as :first_sent
+@16 as :second_sent
+@30 as :first_received
+@40 as :ack_lost
+@71 as :second_received
+@110 as :timeout
+@147 as :ack_received
+@177 as :retry_received
+@205 as :duplicate_ack_received
+
+A@:first_sent -[#6ebaff]> B@:first_received
+A@:second_sent -[#6ebaff]> B@:second_received
+B@:first_received -[#ff8f91]> lossPoint@:ack_lost
+B@:second_received -[#7dd3bf]> A@:ack_received
+A@:timeout -[#ffad66]> B@:retry_received
+B@:retry_received -[#7dd3bf]> A@:duplicate_ack_received
+
+@:first_received
+note bottom of B : <color:#6ebaff>Seq=127 · 80 字节</color>
+@:ack_lost
+note top of lossPoint : <color:#ff8f91>× ACK=207 丢失</color>
+@:second_received
+note bottom of B : <color:#6ebaff>Seq=207 · 40 字节</color>
+@:timeout
+note top of A : <color:#ffad66>首段 RTO 到期</color>
+@:ack_received
+note top of A : <color:#7dd3bf>ACK=247 · 超时后到达</color>
+@:retry_received
+note bottom of B : <color:#ffad66>重传 Seq=127 · 80 字节</color>
+@:duplicate_ack_received
+note top of A : <color:#7dd3bf>ACK=247 · 重复确认</color>
+@260
+@enduml
