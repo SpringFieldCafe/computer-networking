@@ -24,6 +24,9 @@ PC_DEFAULTS = (
     ("simpc_ipv6", "::"), ("simpc_prefix", "128"), ("simpc_gatewayv6", "::"),
     ("simpc_dhcp_state", "0"), ("simpc_dhcpv6_state", "0"), ("simpc_dns_auto_state", "0"),
 )
+SAVED_PC_DEFAULTS = {"simpc_src_num": "0", "simpc_src_step": "0", "simpc_group_num": "0",
+    "simpc_type": "MODE_IS_INCLUDE", "simpc_group_step": "0", "simpc_igmp_version": "1",
+    "simpc_group_ip_start": "0.0.0.0", "simpc_src_ip_start": "0.0.0.0"}
 
 
 def pc_settings(experiment, name):
@@ -110,7 +113,9 @@ def validate_topology(root, experiment, manifest=None):
         if not switch:
             settings = dict(re.findall(r"-(simpc_\w+)\s+(\S+)", d.get("settings", "")))
             wanted_settings = dict(re.findall(r"-(simpc_\w+)\s+(\S+)", pc_settings(experiment, name)))
-            if settings != wanted_settings:
+            if (any(settings.get(k) != v for k, v in wanted_settings.items()) or
+                    any(k not in SAVED_PC_DEFAULTS or v != SAVED_PC_DEFAULTS[k]
+                        for k, v in settings.items() if k not in wanted_settings)):
                 raise ValueError(f"{name} IPv4/原生 PC 参数不一致")
     used, actual = set(), set()
     for line in root.findall("./lines/line"):

@@ -166,19 +166,43 @@ class Win32Native:
                                bool(self.u.IsWindowVisible(hwnd)), bool(self.u.IsWindowEnabled(hwnd))))
         return rows
 
+    def _wait_for_keyboard(self, hwnd, expected, deadline):
+        """按键冲突只等待，不重发字符、不改变任何键态；等待期间仍核对输入行。"""
+        announced, released_at = False, None
+        while True:
+            if self.text(hwnd) != expected:
+                raise PCConsoleError('等待输入时命令行被改写；尚未按Enter，请检查待输入行', {'enter_sent': False})
+            held = any(self.u.GetAsyncKeyState(key) & 0x8000 for key in (0x10, 0x11, 0x12))
+            if not held and not announced:
+                return
+            now = time.monotonic()
+            if held:
+                released_at = None
+                if not announced:
+                    print('检测到Shift/Ctrl/Alt按下，暂停PC命令输入；请松开按键，助手将继续，最长等待15秒。', flush=True)
+                    announced = True
+            elif released_at is None:
+                released_at = now
+            elif now - released_at >= .2:
+                return
+            if now >= deadline:
+                raise PCConsoleError('等待Shift/Ctrl/Alt释放超时；本命令尚未按Enter，请松开按键并检查待输入行',
+                                     {'enter_sent': False})
+            time.sleep(.05)
+
     def submit(self, hwnd, command, before):
         # WM_CHAR 走原生 CCmdEdit 的命令缓存；WM_SETTEXT/EM_REPLACESEL 只改屏幕，
         # 不保证内部命令缓存同步，因此不使用。逐字符回读后才按 Enter。
         # 本机 DLL 的 OnChar(0x10001cf0)直接处理普通字符与 Enter，无需先发
         # WM_KEYDOWN；它先核 engine+0x188（StartSimTool 置1，Stop置0）。
         # 未启动的原生 PC 会忽略字符；FakeNative 通过不代表实机执行成功。
+        deadline = time.monotonic() + 15
+        self._wait_for_keyboard(hwnd, before, deadline)
         self.send(hwnd, EM_SETSEL, -1, -1)
-        for char in command:
-            if any(self.u.GetAsyncKeyState(key) & 0x8000 for key in (0x10, 0x11, 0x12)):
-                raise PCConsoleError('用户正按住 Shift/Ctrl/Alt；停止后台输入，请手动检查待输入行', {'enter_sent': False})
+        for index, char in enumerate(command):
+            self._wait_for_keyboard(hwnd, before + command[:index], deadline)
             self.send(hwnd, WM_CHAR, ord(char), 1)
-        if self.text(hwnd) != before + command:
-            raise PCConsoleError('命令输入回读不一致；尚未自动按 Enter，请确认本工程 PC 已启动，必要时打开命令页', {'enter_sent': False})
+        self._wait_for_keyboard(hwnd, before + command, deadline)
         self.send(hwnd, WM_CHAR, 13, 1)
 
     def interrupt(self, hwnd):
@@ -289,7 +313,7 @@ def parse_ipconfig(text, expected):
             'verified_gateway': bool(gateway and gateway_ok)}
 
 
-def parse_ping(text, target_ip, requested_count):
+def parse_ping(text, target_ip, requested_count, *, source_ip=None, gateway_ip=None):
     """只解析本轮命令之后的原始增量。缺统计时保留未知，不把超时猜成四丢。"""
     # 本机 SimPC DLL 的四种统计格式均为独立的 transmitted/received 行，
     # 行尾无句点；与 Windows 系统 ping 的统计格式不同。依据保存在 local。
@@ -305,16 +329,30 @@ def parse_ping(text, target_ip, requested_count):
             seq = re.search(r'(?i)\bseq\s*[=:]\s*(\d+)', line)
             replies.append({'ip': ip[1], 'seq': int(seq[1]) if seq else None, 'raw': line})
     timeouts = len(re.findall(r'(?im)^\s*(?:Request\s+(?:timeout|timed out)|请求超时)[!.。]?\s*$', text))
-    unreachables = len(re.findall(r'(?im)^.*(?:Destination host unreachable|host\s+\S+\s+(?:not\s+reachable|unreachable)|No gateway found).*$', text))
+    unreachable_rows = re.findall(r'(?im)^.*(?:Destination host unreachable|host\s+\S+\s+(?:not\s+reachable|unreachable)|No gateway found).*$', text)
+    unreachables = len(unreachable_rows)
     headers = re.findall(r'(?im)^\s*---\s+(' + IP_RE + r')\s+ping statistics\s+---\s*$', text)
-    echo_target = re.search(r'(?im)^\s*Ping\s+' + re.escape(target_ip) + r'(?:\s|:|\[)', text) is not None
-    consistent = (sent is not None and recv is not None and headers == [target_ip]
+    echo_target = re.findall(r'(?im)^[ \t]*Ping[ \t]+(' + IP_RE + r')[ \t]*(?::|\[)', text) == [target_ip]
+    # SimPC 在网关 ARP 失败时，统计标题会使用网关 IP。仅接受已回读身份、
+    # 原始命令回显及逐条本机/网关不可达记录共同核对的零应答结果。
+    command_echo = re.findall(r'(?im)^\s*(?:PC>)?ping\s+(' + IP_RE + r')\s+-c\s+(\d+)\s+-w\s+1000\s*$', text)
+    known_senders = {source_ip, gateway_ip} - {None, '', '0.0.0.0'}
+    gateway_summary = bool(source_ip and gateway_ip not in (None, '', '0.0.0.0')
+        and headers == [gateway_ip] and gateway_ip != target_ip and echo_target
+        and command_echo == [(target_ip, str(requested_count))]
+        and sent == requested_count and recv == 0 and unreachables == sent and timeouts == 0
+        and all((m := re.match(r'\s*From\s+(' + IP_RE + r')\s*:\s*Destination host unreachable\s*$', line, re.I))
+                and m[1] in known_senders for line in unreachable_rows)
+        and not re.search(r'(?im)^\s*(?:From|Reply from)\s+\S+\s*:\s*bytes\s*[=:]', text))
+    target_verified = echo_target and (headers == [target_ip] or gateway_summary)
+    consistent = (sent is not None and recv is not None and target_verified
                   and echo_target and sent == requested_count and 0 <= recv <= sent
                   and recv == len(replies) and len({r['seq'] for r in replies if r['seq'] is not None})
                   == len([r for r in replies if r['seq'] is not None]))
     return {'sent': sent, 'received': recv, 'unknown': not consistent,
             'reply_lines': replies, 'timeout_lines': timeouts, 'unreachable_lines': unreachables,
-            'target_verified': headers == [target_ip] and echo_target}
+            'target_verified': target_verified, 'statistics_ip': headers[0] if len(headers) == 1 else None,
+            'gateway_statistics': gateway_summary}
 
 
 class PCConsole:
@@ -470,6 +508,8 @@ class PCConsole:
         result = self._execute(source, 'ipconfig', output_dir)
         result.update(parse_ipconfig(result['raw_text'], self.hosts[source]))
         verified = all(result[key] for key in ('verified_ip', 'verified_mac', 'verified_mask', 'verified_gateway'))
+        result['identity_verification'] = ('verified' if verified and result['status'] == 'completed'
+            else 'mismatch' if result['status'] == 'completed' else 'command_failed')
         if not verified:
             if result['status'] == 'completed':
                 result.update(status='identity_mismatch', error='PC 实际 IPv4/MAC/掩码/网关与选定工程拓扑不符；停止发包')
@@ -498,7 +538,8 @@ class PCConsole:
             result = self.ipconfig(name, output_dir)
             hosts[name].update(result)
             if result['status'] != 'completed' or not all(result[key] for key in ('verified_ip', 'verified_mac', 'verified_mask', 'verified_gateway')):
-                return {'status': 'failed', 'hosts': hosts, 'missing': [], 'error': f'{name} IPv4/MAC/掩码/网关或命令状态核验失败'}
+                return {'status': 'failed', 'hosts': hosts, 'missing': [],
+                        'error': f'{name} '+str(result.get('error') or result['status'])+'；原始记录：'+result['raw_file']}
             self.verified.add(name)
         return {'status': 'ready', 'hosts': hosts, 'missing': []}
 
@@ -508,8 +549,11 @@ class PCConsole:
         for name in self.required:
             self._locate(name)
         result = self.ipconfig(source, output_dir)
+        if result.get('identity_verification') == 'command_failed':
+            raise PCConsoleError('发包前ipconfig执行失败，尚未取得本次参数：'+str(result.get('error') or result['status'])
+                                 +'；原始记录：'+result['raw_file'], result)
         if result['status'] != 'completed' or not all(result[key] for key in ('verified_ip', 'verified_mac', 'verified_mask', 'verified_gateway')):
-            raise PCConsoleError('发包前源 PC IPv4/MAC/掩码/网关再核验失败', result)
+            raise PCConsoleError('发包前源 PC IPv4/MAC/掩码/网关再核验失败；原始记录：'+result['raw_file'], result)
         return result
 
     def ping(self, source, target_ip, count=4, output_dir=None):
@@ -523,7 +567,8 @@ class PCConsole:
         # 语法由本机 SimPC DLL 的原生帮助字符串实证，host 必须位于参数前。
         command = f'ping {target_ip} -c {count} -w 1000'
         result = self._execute(source, command, directory)
-        result.update(parse_ping(result['raw_text'], target_ip, count))
+        result.update(parse_ping(result['raw_text'], target_ip, count,
+                                 source_ip=self.hosts[source]['ip'], gateway_ip=self.hosts[source].get('gateway')))
         result.update(target_ip=target_ip, requested_count=count, verified_ip=identity['verified_ip'],
                       verified_mac=identity['verified_mac'], verified_mask=identity['verified_mask'],
                       verified_gateway=identity['verified_gateway'], identity_record=identity['raw_file'])

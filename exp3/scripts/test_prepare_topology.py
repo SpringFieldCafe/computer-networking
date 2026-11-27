@@ -11,6 +11,17 @@ from prepare_topology import build_topology, generate_bundle, load_port_range_de
 
 
 class TopologyTests(unittest.TestCase):
+    def test_ensp_saved_igmp_defaults_do_not_change_experiment(self):
+        root = build_topology('part1')
+        for dev in root.findall('./devices/dev'):
+            if dev.get('model') == 'PC':
+                dev.set('settings', dev.get('settings')+' -simpc_src_num 0 -simpc_src_step 0 -simpc_group_num 0 -simpc_type MODE_IS_INCLUDE -simpc_group_step 0 -simpc_igmp_version 1 -simpc_group_ip_start 0.0.0.0 -simpc_src_ip_start 0.0.0.0')
+        self.assertEqual(validate_topology(root, 'part1')['devices'], 5)
+        pc = next(x for x in root.findall('./devices/dev') if x.get('model') == 'PC')
+        pc.set('settings', pc.get('settings').replace('192.168.1.2', '192.168.1.99'))
+        with self.assertRaises(ValueError):
+            validate_topology(root, 'part1')
+
     def test_course_mapping(self):
         self.assertEqual(EXP1_LINKS, (("S1", 1, "PC1", 1), ("S1", 2, "PC2", 1),
                                     ("S1", 13, "PC3", 1), ("S1", 14, "PC4", 1)))

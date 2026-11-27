@@ -47,8 +47,8 @@ def runtime_guard(stage, ports, bundle=None):
     topo_path = selected/TOPOLOGY_FILES[experiment]
     expected_hash = manifest.get('files_sha256', {}).get(topo_path.name)
     actual_hash = hashlib.sha256(topo_path.read_bytes()).hexdigest()
-    if not expected_hash or expected_hash != actual_hash:
-        raise ValueError('拓扑哈希与选定批次 manifest 不一致，请核对工程或重新准备批次')
+    if not expected_hash:
+        raise ValueError('批次 manifest 缺少拓扑来源哈希，请核对工程目录')
     topo = read_topology(topo_path)
     validate_topology(topo, experiment, manifest)
     devices = sorted((d for d in topo.findall('./devices/dev') if d.get('model') == 'S3700'), key=lambda d: d.get('name'))
@@ -85,7 +85,8 @@ def runtime_guard(stage, ports, bundle=None):
                 r['Name'].lower().removesuffix('.exe') != 'ensp_client' for r in rows)):
         raise ValueError('Console 进程归属与 eNSP 不符，停止连接')
     return {'bundle': str(selected), 'device_ids': {d.get('name'): d.get('id') for d in devices},
-            'topology_sha256': actual_hash, 'manifest_ids_verified': True,
+            'topology_sha256': actual_hash, 'generated_topology_sha256': expected_hash,
+            'saved_since_generation': actual_hash != expected_hash, 'manifest_ids_verified': True,
             'console_owners': rows, 'same_console_process_verified': True,
             'live_device_id_binding_verified': False,
             'runtime_identity_status': '运行待核：hardcfg 为缓存资源；活进程到设备 ID 的关联须现场核对',
@@ -171,10 +172,17 @@ def commands_for(stage, name):
     return commands + ['return']
 
 
+def normalize_console(text):
+    """仅清理解析用副本；Console 归档仍保留分页提示和原始回显。"""
+    text = ANSI.sub(b'', text.encode('utf-8')).decode('utf-8')
+    text = re.sub(r'\r+\n?', '\n', text)
+    return re.sub(r'(?i)[ \t]*-{2,}[ \t]*More[ \t]*-{2,}[ \t\x08]*', '\n', text)
+
+
 def interface_blocks(text):
     blocks = {}
     current = None
-    for line in text.splitlines():
+    for line in normalize_console(text).splitlines():
         match = re.fullmatch(r'interface\s+(\S+)', line.strip(), re.I)
         if match:
             current = match.group(1).lower()
@@ -208,6 +216,9 @@ def required_ports(stage, name):
 
 def verify_config(stage, name, config, ip_brief='', vlan_output=None):
     """核对设备回读的生效配置，默认 PVID=1；运行状态另列，便于排障。"""
+    config, ip_brief = normalize_console(config), normalize_console(ip_brief)
+    if vlan_output is not None:
+        vlan_output = normalize_console(vlan_output)
     blocks = interface_blocks(config)
     issues, warnings = [], []
     if not blocks:

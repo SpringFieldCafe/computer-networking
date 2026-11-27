@@ -351,6 +351,70 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(len([text for text in events if text.startswith("现在请")]), 2)
         self.assertNotIn(str(old), [c["path"] for c in result["captures"]])
 
+    def test_existing_anonymous_capture_can_be_confirmed_before_prompt(self):
+        candidate = {"path": str(self.path), "pid": 20,
+                     "started_at": "2000-01-01T00:00:00+00:00", "capture_helper_pid": 123}
+        session = capture.CaptureSession(["S1-PC1"], HOSTS, self.folder / "existing",
+                                         candidates=[candidate], require_active=True, kind="测试夹具")
+        events = []
+        answers = iter(["invalid", "2", "1"])
+        result = session.enroll_missing(progress=events.append, input_fn=lambda _: next(answers))
+        self.assertEqual(result["status"], "ready")
+        self.assertEqual(session.mapping["S1-PC1"]["pid"], 20)
+        self.assertFalse(any(message.startswith("现在请") for message in events))
+        journal = json.loads(Path(result["enrollment_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(journal["steps"][0]["status"], "bound_existing")
+
+    def test_existing_capture_is_not_reused_for_two_links(self):
+        candidate = {"path": str(self.path), "pid": 20,
+                     "started_at": "2000-01-01T00:00:00+00:00", "capture_helper_pid": 123}
+        session = capture.CaptureSession(["S1-PC1", "S1-PC2"], HOSTS, self.folder / "existing",
+                                         candidates=[candidate], require_active=True, kind="测试夹具")
+        prompts = []
+        def answer(prompt):
+            prompts.append(prompt)
+            return "1"
+        result = session.enroll_missing(timeout=.02, poll_interval=.01, progress=lambda _: None,
+                                        input_fn=answer)
+        self.assertEqual(len(prompts), 1)
+        self.assertEqual(result["missing"], ["S1-PC2"])
+
+    def test_new_capture_not_offered_again_after_an_existing_capture(self):
+        extra = [self.folder/'pc2-new.pcap', self.folder/'pc3-new.pcap']
+        for path in extra:
+            path.write_bytes(pcap_header())
+        current = [{'path':str(self.path), 'pid':20,
+                    'started_at':'2000-01-01T00:00:00+00:00', 'capture_helper_pid':123}]
+        prompts = []
+        def answer(prompt):
+            prompts.append(prompt)
+            self.assertEqual(len(prompts), 1, '新绑定的PC2抓包不应再次供PC3选择')
+            return '1'
+        def progress(message):
+            if message.startswith('现在请'):
+                index = 0 if 'S1-PC2' in message else 1
+                current.append({'path':str(extra[index]), 'pid':30+index,
+                                'started_at':capture.now(), 'capture_helper_pid':123})
+        session = capture.CaptureSession(['S1-PC1','S1-PC2','S1-PC3'], HOSTS,
+                    self.folder/'mixed-enrollment', candidates=lambda:list(current),
+                    require_active=True, kind='测试夹具')
+        result = session.enroll_missing(timeout=1, progress=progress, input_fn=answer, settle_seconds=0)
+        self.assertEqual(result['status'], 'ready')
+        self.assertEqual(len({item['path'] for item in result['captures']}), 3)
+        self.assertEqual(len(prompts), 1)
+
+    def test_existing_capture_exit_during_selection_is_rejected(self):
+        current = [{"path": str(self.path), "pid": 20,
+                    "started_at": "2000-01-01T00:00:00+00:00", "capture_helper_pid": 123}]
+        session = capture.CaptureSession(["S1-PC1"], HOSTS, self.folder / "existing",
+                                         candidates=lambda: list(current), require_active=True, kind="测试夹具")
+        def answer(_):
+            current.clear()
+            return "1"
+        result = session.enroll_missing(progress=lambda _: None, input_fn=answer)
+        self.assertEqual(result["status"], "needs_input")
+        self.assertFalse(session.mapping)
+
     def test_enrollment_concurrent_captures_stop_without_guessing(self):
         second = self.folder / "second.pcap"
         second.write_bytes(pcap_header())
@@ -584,6 +648,23 @@ class DiscoveryTests(unittest.TestCase):
             self.assertEqual(len(result), 1)
             self.assertEqual(result[0]["pid"], 123)
             self.assertEqual(result[0]["path"], str(valid.resolve()))
+
+    def test_candidates_accept_zero_padded_pid_without_matching_other_pids(self):
+        for pid in (1, 123, 4960, 22716):
+            for suffix in (str(pid), f'{pid:05d}'):
+                with self.subTest(pid=pid, suffix=suffix), tempfile.TemporaryDirectory() as directory:
+                    valid = Path(directory)/('wiresharkXXXXa'+suffix)
+                    valid.write_bytes(b'TEST FIXTURE: discovery must not read payload')
+                    (Path(directory)/('wiresharkXXXXa'+suffix+'9')).write_bytes(b'other PID')
+                    processes = [{'ProcessId':pid, 'ParentProcessId':90000, 'Name':'dumpcap.exe'},
+                                 {'ProcessId':90000, 'ParentProcessId':90001, 'Name':'Wireshark.exe'},
+                                 {'ProcessId':90001, 'Name':'IP_Capture.exe'}]
+                    with mock.patch.object(Path, 'read_bytes', side_effect=AssertionError('no payload read')):
+                        found = capture.discover_candidates(processes, directory)
+                    self.assertEqual(len(found), 1)
+                    self.assertEqual(found[0]['pid'], pid)
+                    self.assertEqual(found[0]['path'], str(valid.resolve()))
+                    self.assertEqual(found[0]['capture_helper_pid'], 90001)
 
 
 if __name__ == "__main__":

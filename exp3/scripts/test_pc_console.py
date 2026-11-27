@@ -4,6 +4,9 @@ from pathlib import Path
 import struct
 import tempfile
 import unittest
+import contextlib
+import io
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pc_console as pc
@@ -189,6 +192,18 @@ class PCConsoleTests(unittest.TestCase):
         self.assertFalse(self.native.interrupts)
         self.assertEqual(result['raw_text'], '')
 
+    def test_keyboard_blocked_ipconfig_reports_command_failure_instead_of_bad_parameters(self):
+        self.ready()
+        error = pc.PCConsoleError('等待Shift/Ctrl/Alt释放超时', {'enter_sent': False})
+        with patch.object(self.native, 'submit', side_effect=error):
+            with self.assertRaises(pc.PCConsoleError) as raised:
+                self.ping()
+        self.assertIn('ipconfig执行失败', str(raised.exception))
+        self.assertIn('Shift/Ctrl/Alt', str(raised.exception))
+        self.assertEqual(raised.exception.result['identity_verification'], 'command_failed')
+        self.assertFalse(self.native.interrupts)
+        self.assertFalse(any(command.startswith('ping ') for _, command in self.native.commands))
+
     def test_target_and_count_validation_before_command(self):
         self.ready()
         count_before = len(self.native.commands)
@@ -333,7 +348,99 @@ class PCConsoleTests(unittest.TestCase):
         self.assertEqual(len(self.native.commands), before)
 
 
+class NativeSubmitTests(unittest.TestCase):
+    """使用受控键态和时间测试真实submit编排，不加载Windows DLL。"""
+    def submit(self, held, mutate=False):
+        native = object.__new__(pc.Win32Native)
+        state = {'now': 0.0, 'text': 'PC>', 'typed': '', 'enters': 0}
+        native.u = SimpleNamespace(GetAsyncKeyState=lambda key: 0x8000 if held(state) else 0)
+        native.text = lambda hwnd: state['text']
+        def send(hwnd, message, wp=0, lp=0):
+            if message == pc.WM_CHAR:
+                if wp == 13:
+                    state['enters'] += 1
+                else:
+                    state['typed'] += chr(wp)
+                    state['text'] += chr(wp)
+        native.send = send
+        def sleep(seconds):
+            state['now'] += seconds
+            if mutate:
+                state['text'] += 'CONCURRENT INPUT'
+        with patch.object(pc.time, 'monotonic', side_effect=lambda: state['now']), \
+                patch.object(pc.time, 'sleep', side_effect=sleep), contextlib.redirect_stdout(io.StringIO()):
+            try:
+                native.submit(1, 'ipconfig', 'PC>')
+                error = None
+            except pc.PCConsoleError as exc:
+                error = exc
+        return state, error
+
+    def test_transient_modifier_at_start_waits_and_submits_once(self):
+        state, error = self.submit(lambda s: s['now'] < .3)
+        self.assertIsNone(error)
+        self.assertEqual(state['typed'], 'ipconfig')
+        self.assertEqual(state['enters'], 1)
+        self.assertGreaterEqual(state['now'], .5)
+
+    def test_transient_modifier_mid_command_does_not_repeat_characters(self):
+        state, error = self.submit(lambda s: len(s['typed']) == 3 and s['now'] < .3)
+        self.assertIsNone(error)
+        self.assertEqual(state['typed'], 'ipconfig')
+        self.assertEqual(state['enters'], 1)
+
+    def test_modifier_before_enter_waits_before_submitting(self):
+        state, error = self.submit(lambda s: s['typed'] == 'ipconfig' and s['now'] < .3)
+        self.assertIsNone(error)
+        self.assertEqual(state['enters'], 1)
+        self.assertGreaterEqual(state['now'], .5)
+
+    def test_persistent_modifier_sends_no_characters_or_enter(self):
+        state, error = self.submit(lambda s: True)
+        self.assertIn('释放超时', str(error))
+        self.assertFalse(error.result['enter_sent'])
+        self.assertEqual(state['typed'], '')
+        self.assertEqual(state['enters'], 0)
+
+    def test_concurrent_input_while_waiting_does_not_resume(self):
+        state, error = self.submit(lambda s: s['now'] < .3, mutate=True)
+        self.assertIn('命令行被改写', str(error))
+        self.assertFalse(error.result['enter_sent'])
+        self.assertEqual(state['typed'], '')
+        self.assertEqual(state['enters'], 0)
+
+
 class ParsingTests(unittest.TestCase):
+    def gateway_failure(self):
+        target = '192.168.200.2'
+        return ('ping '+target+' -c 4 -w 1000\r\n\r\n'
+                'Ping '+target+': 32 data bytes, Press Ctrl_C to break\r\n'
+                + 'From 192.168.100.1: Destination host unreachable\r\n'*4
+                + '\r\n--- 192.168.100.254 ping statistics ---\r\n'
+                '  4 packet(s) transmitted\r\n  0 packet(s) received\r\n  100.00% packet loss\r\n\r\nPC>')
+
+    def test_simpc_gateway_summary_requires_verified_context_and_finite_command(self):
+        text = self.gateway_failure()
+        result = pc.parse_ping(text, '192.168.200.2', 4,
+                               source_ip='192.168.100.1', gateway_ip='192.168.100.254')
+        self.assertEqual((result['sent'], result['received'], result['unknown']), (4, 0, False))
+        self.assertTrue(result['target_verified'] and result['gateway_statistics'])
+        self.assertEqual(result['statistics_ip'], '192.168.100.254')
+        variants = [text.replace('ping 192.168.200.2 -c 4 -w 1000', ''),
+                    text.replace(' -c 4 ', ' -c 3 '),
+                    text.replace('From 192.168.100.1', 'From 192.168.100.99'),
+                    text.replace('0 packet(s) received', '1 packet(s) received'),
+                    text.replace('From 192.168.100.1: Destination host unreachable', 'Request timeout!', 1),
+                    text.replace('Ping 192.168.200.2:', 'Ping 192.168.200.3:'),
+                    text+'\nFrom 192.168.200.2: bytes=32 seq=1 ttl=128 time<1 ms']
+        for variant in variants:
+            with self.subTest(variant=variant):
+                self.assertTrue(pc.parse_ping(variant, '192.168.200.2', 4,
+                    source_ip='192.168.100.1', gateway_ip='192.168.100.254')['unknown'])
+        self.assertTrue(pc.parse_ping(text, '192.168.200.2', 4)['unknown'])
+        self.assertTrue(pc.parse_ping(text, '192.168.200.2', 4,
+            source_ip='192.168.100.1', gateway_ip='192.168.100.253')['unknown'])
+
     def test_four_installed_dll_statistics_layouts(self):
         # 根据本机四个原生格式构造测试输入，不是网络运行结果。
         summaries = [

@@ -33,9 +33,9 @@ def main():
         result['checks']['topology'] = {}
         for part in EXPERIMENTS:
             path = bundle/TOPOLOGY_FILES[part]
-            if hashlib.sha256(path.read_bytes()).hexdigest() != manifest['files_sha256'][path.name]:
-                raise ValueError('准备拓扑哈希与批次清单不同')
             result['checks']['topology'][part] = validate_topology(read_topology(path), part, manifest)
+            result['checks']['topology'][part]['saved_since_generation'] = (
+                hashlib.sha256(path.read_bytes()).hexdigest() != manifest['files_sha256'][path.name])
         result['bundle'] = str(bundle)
     except (OSError, ValueError, KeyError) as exc:
         result['errors'].append(str(exc))
