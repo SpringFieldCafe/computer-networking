@@ -637,7 +637,7 @@ class DiscoveryTests(unittest.TestCase):
 
     def test_candidates_require_live_dumpcap_pid_and_do_not_read_files(self):
         with tempfile.TemporaryDirectory() as directory:
-            valid = Path(directory) / "wireshark_fixturea123"
+            valid = Path(directory) / "wireshark_fixturea00123"
             valid.write_bytes(b"not read during discovery")
             (Path(directory) / "wireshark_othera999").write_bytes(b"unrelated")
             processes = [{"ProcessId": 123, "ParentProcessId": 10, "Name": "dumpcap.exe",
