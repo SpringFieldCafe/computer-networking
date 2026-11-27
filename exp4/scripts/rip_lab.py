@@ -21,7 +21,7 @@ MASK = "255.0.0.0"
 ETH0 = "Ethernet0/0/0"
 ETH1 = "Ethernet0/0/1"
 GE0 = "GigabitEthernet0/0/0"
-PC_PORT = "Ethernet0/0/1"
+PC_PORT = "GE0/0/1"
 ROUTERS = {"R1": 2300, "R2": 2301, "R3": 2302}
 
 # PPT 第 17 页的两端设备、端口和地址，按 window 1–5 排列。
