@@ -359,7 +359,7 @@ def parse_ping(text, target_ip, requested_count, *, source_ip=None, gateway_ip=N
 
 class PCConsole:
     def __init__(self, process_id, expected_hosts, *, native=None, timeout=25,
-                 local_root=None, expected_mask='255.255.255.0'):
+                 local_root=None, expected_mask='255.255.255.0', capture_screenshots=True):
         if isinstance(process_id, bool) or int(process_id) <= 0:
             raise ValueError('需要 eNSP_Client 的有效 PID')
         self.process_id = int(process_id)
@@ -367,6 +367,7 @@ class PCConsole:
             raise ValueError('命令超时须为 0.05—120 秒')
         self.timeout = timeout
         self.local_root = local_root
+        self.capture_screenshots = capture_screenshots
         expected_mask = str(IPv4Address(expected_mask))
         self.hosts = {}
         for name, original in expected_hosts.items():
@@ -494,13 +495,16 @@ class PCConsole:
             result['raw_file'] = str(directory / (filename + '.txt'))
             with Path(result['raw_file']).open('x', encoding='utf-8', newline='') as stream:
                 stream.write('=== BEFORE (原文) ===\n' + before + '\n=== AFTER (原文) ===\n' + after)
-            try:
-                # 整个 PC 对话框可能仍选中 UDP 标签，必须取实际命令控件，
-                # 不通过切页/显窗/合成文字来生成命令截图。
-                shot = self.native.screenshot(control, directory / (filename + '.png'))
-                result.update(screenshot=shot.get('path'), screenshot_missing=shot.get('missing'))
-            except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
-                result['screenshot_missing'] = '实窗截图失败，待用户现场截图: ' + str(exc)
+            if self.capture_screenshots:
+                try:
+                    # 整个 PC 对话框可能仍选中 UDP 标签，必须取实际命令控件，
+                    # 不通过切页/显窗/合成文字来生成命令截图。
+                    shot = self.native.screenshot(control, directory / (filename + '.png'))
+                    result.update(screenshot=shot.get('path'), screenshot_missing=shot.get('missing'))
+                except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+                    result['screenshot_missing'] = '实窗截图失败，待用户现场截图: ' + str(exc)
+            else:
+                result['screenshot_missing'] = '待用户现场截图'
             self._save(result, directory / (filename + '.json'))
         return result
 
