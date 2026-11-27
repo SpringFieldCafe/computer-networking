@@ -1,6 +1,7 @@
 """生成并核对实验五的 eNSP 拓扑、路由器配置和服务测试文件。"""
 
 import argparse
+import json
 from datetime import datetime
 from pathlib import Path
 import re
@@ -20,6 +21,7 @@ DOMAIN = "www.hubu.edu.cn"
 FTP_DOMAIN = "ftp.hubu.edu.cn"
 HTTP_FILE = "default.htm"
 FTP_FILE = "download.txt"
+TELNET_PLACEHOLDERS = ("__TELNET_USERNAME__", "__TELNET_PASSWORD__")
 CONSOLES = {"R1": 2400, "R2": 2401, "LSW1": 2402}
 
 # 第 3 页的两组拓扑。课件未标注 LSW1 的端口序号，统一用 Ethernet0/0/1 到 5。
@@ -55,12 +57,29 @@ def app_settings(name, mac):
     return endpoint_settings(DEVICES[name][0], APP_IP[name], APP_MASK, "0.0.0.0", dns, mac)
 
 
-def router_commands(name):
+def read_telnet_credentials(path):
+    try:
+        config = json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return None
+    except (UnicodeError, json.JSONDecodeError):
+        raise ValueError("本地 Telnet 配置须使用 UTF-8 JSON。") from None
+    if not isinstance(config, dict):
+        raise ValueError("本地 Telnet 配置须包含 username 和 password。")
+    username, password = config.get("username"), config.get("password")
+    if not all(isinstance(value, str) and re.fullmatch(r"[!-~]+", value)
+               for value in (username, password)):
+        raise ValueError("Telnet 用户名和口令各须为一个无空格的可打印 ASCII 字符串。")
+    return username, password
+
+
+def router_commands(name, credentials=TELNET_PLACEHOLDERS):
     commands = ("undo terminal monitor", "system-view", f"sysname {name}", f"interface {ETH0}",
                 f"ip address {ROUTER_IP[name]} 255.0.0.0", "quit")
     if name == "R2":
-        commands += ("telnet server enable", "aaa", "local-user test password cipher <LAB_PASSWORD>",
-                     "local-user test privilege level 3", "local-user test service-type telnet", "quit",
+        username, password = credentials
+        commands += ("telnet server enable", "aaa", f"local-user {username} password cipher {password}",
+                     f"local-user {username} privilege level 3", f"local-user {username} service-type telnet", "quit",
                      "user-interface vty 0 4", "authentication-mode aaa", "user privilege level 3",
                      "protocol inbound telnet", "quit")
     return commands + ("return",)
@@ -144,6 +163,7 @@ def validate_topology(root):
 
 
 def prepare():
+    credentials = read_telnet_credentials(LOCAL / "telnet.json")
     bundle = LOCAL / "topology" / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     project = bundle / "实验5-运输层及应用层.topo"
     root = build_topology()
@@ -152,8 +172,10 @@ def prepare():
     ET.ElementTree(root).write(project, encoding="utf-8", xml_declaration=True)
     for name in ("config", "www", "ftp", "downloads", "captures", "figure", "records"):
         (bundle / name).mkdir()
-    for router, filename in (("R1", "R1.cfg"), ("R2", "R2.cfg.in")):
-        (bundle / "config" / filename).write_text("\n".join(router_commands(router)) + "\n", encoding="ascii")
+    r2_config = "R2.cfg" if credentials else "R2.cfg.in"
+    for router, filename in (("R1", "R1.cfg"), ("R2", r2_config)):
+        commands = router_commands(router, credentials or TELNET_PLACEHOLDERS)
+        (bundle / "config" / filename).write_text("\n".join(commands) + "\n", encoding="ascii")
     (bundle / "www" / HTTP_FILE).write_text(
         "<!doctype html>\n<meta charset=\"utf-8\">\n<title>Experiment 5 HTTP</title>\n"
         "<p>eNSP experiment 5 HTTP test file.</p>\n", encoding="ascii")
@@ -163,7 +185,10 @@ def prepare():
 
 def show_plan(project):
     print("运输层\nR1 Ethernet0/0/0  2.2.2.1/8  <->  2.2.2.2/8 Ethernet0/0/0 R2")
-    print("R2.cfg.in 中的 <LAB_PASSWORD> 在模拟器 Console 手动换成本次实验口令。")
+    if (project.parent / "config" / "R2.cfg").is_file():
+        print("R2 使用 config/R2.cfg。登录信息见本地 exp5/local/telnet.json。")
+    else:
+        print("在 config/R2.cfg.in 的副本中填写登录信息，或在本地 exp5/local/telnet.json 设置 username 和 password 后重新准备。")
     print("在 R1–R2 开始抓包后，从 R1 执行 telnet 2.2.2.2，登录后执行 display clock。")
     print("应用层\n所有节点为 /24，应用客户端和 PC1 的 DNS 为 1.1.1.2。")
     for port, (name, address) in enumerate(APP_IP.items(), 1):
