@@ -194,12 +194,17 @@ def query(sock, command, log):
     return response
 
 
-def collect(project, phase, apply=False):
-    ports = validate_topology(read_topology(project), phase)
-    if not project.resolve().is_relative_to(LOCAL.resolve()):
+def collect(project, phase, apply=False, *, output=None):
+    project = Path(project).resolve()
+    if not project.is_relative_to(LOCAL.resolve()):
         raise ValueError("请把工程及其结果放在 exp4/local 下。")
-    action = "configure" if apply else phase
-    output = project.parent / "records" / (action + "-" + datetime.now().strftime("%Y%m%d-%H%M%S-%f"))
+    ports = validate_topology(read_topology(project), phase)
+    if output is None:
+        action = "configure" if apply else phase
+        output = project.parent / "records" / (action + "-" + datetime.now().strftime("%Y%m%d-%H%M%S-%f"))
+    output = Path(output).resolve()
+    if not output.is_relative_to(LOCAL.resolve()):
+        raise ValueError("请把 Console 记录保存在 exp4/local 下。")
     output.mkdir(parents=True)
     print(f"Console 原始输出目录 {output}", flush=True)
     snapshots = {}
