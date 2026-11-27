@@ -114,6 +114,16 @@ def analyze(capture_dir, phase, binary):
     return parsed, selected_rows
 
 
+def save_analysis(output, summary, windows):
+    output.mkdir(parents=True)
+    (output / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    for window, rows in windows.items():
+        with (output / f"window{window}.csv").open("x", encoding="utf-8-sig", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=FIELDS)
+            writer.writeheader()
+            writer.writerows(rows)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("capture_dir", type=Path, help="存放同一阶段 window1.pcap 等抓包文件的目录")
@@ -125,13 +135,7 @@ def main():
         summary, windows = analyze(args.capture_dir, args.phase, binary)
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         output = LOCAL / "analysis" / f"{args.phase}-{stamp}"
-        output.mkdir(parents=True)
-        (output / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        for window, rows in windows.items():
-            with (output / f"window{window}.csv").open("x", encoding="utf-8-sig", newline="") as stream:
-                writer = csv.DictWriter(stream, fieldnames=FIELDS)
-                writer.writeheader()
-                writer.writerows(rows)
+        save_analysis(output, summary, windows)
     except (AnalysisError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
         parser.exit(1, f"抓包分析停止：{exc}\n")
     print(f"分析目录 {output}")
