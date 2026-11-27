@@ -50,6 +50,16 @@ def ensp_pids():
     return [values] if isinstance(values, int) else values
 
 
+def start_elevated(arguments, *, cwd):
+    """通过 Windows 权限确认启动新的交互式 Python 助手。"""
+    shell = C.WinDLL('shell32', use_last_error=True)
+    shell.ShellExecuteW.argtypes = [W.HWND, W.LPCWSTR, W.LPCWSTR, W.LPCWSTR, W.LPCWSTR, C.c_int]
+    shell.ShellExecuteW.restype = C.c_ssize_t
+    result = shell.ShellExecuteW(None, 'runas', sys.executable,
+                                 subprocess.list2cmdline(arguments), str(cwd), 1)
+    return result > 32
+
+
 def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv) or ['menu']
     assistant = ROOT/'scripts'/'assistant.py'
@@ -64,12 +74,7 @@ def main(argv=None):
         json.dumps(launch, ensure_ascii=False, indent=2), encoding='utf-8')
     if launch['elevation_required']:
         print('eNSP正在以管理员身份运行。为允许PC后台输入，Windows将请求以相同权限启动助手。', flush=True)
-        shell = C.WinDLL('shell32', use_last_error=True)
-        shell.ShellExecuteW.argtypes = [W.HWND, W.LPCWSTR, W.LPCWSTR, W.LPCWSTR, W.LPCWSTR, C.c_int]
-        shell.ShellExecuteW.restype = C.c_ssize_t
-        result = shell.ShellExecuteW(None, 'runas', sys.executable,
-                                    subprocess.list2cmdline(['-X', 'utf8', str(assistant), *args]), str(ROOT.parent), 1)
-        if result <= 32:
+        if not start_elevated(['-X', 'utf8', str(assistant), *args], cwd=ROOT.parent):
             print('同权限启动未完成；请重新运行入口并查看Windows提示。')
             return 1
         return 0
