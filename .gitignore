@@ -168,3 +168,4 @@ Desktop.ini
 # AOCI files stay local.
 /.aoci/
 /aoci.txt
+/aoci.*.txt
