@@ -757,8 +757,10 @@ class CaptureSession:
         命令行本身没有链路名。这里通过用户按指定链路执行的唯一新启动动作
         建立明确映射；提供 input_fn 时可由用户确认已有匿名捕获的链路。
         两个并发新启动直接停止绑定。
-        timeout 为每条链路等待秒数。进程父链、出生时刻及基线均归档到local。
+        timeout 为每条链路等待秒数，None 表示持续等待。进程父链、出生时刻及基线均归档到local。
         """
+        if timeout is None:
+            timeout = float("inf")
         if timeout <= 0 or poll_interval <= 0 or settle_seconds < 0:
             raise ValueError("等待时间及轮询间隔须为正，稳定等待时间须为非负。")
         discovery = self.discover()
