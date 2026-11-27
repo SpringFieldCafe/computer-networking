@@ -63,6 +63,18 @@ def runtime_guard(stage, ports, bundle=None):
         ids = [value.strip('{}"').upper() for value in ids]
         if ids != [dev.get('id').upper()]:
             raise ValueError(f'{dev.get("name")} 的新工程运行资源尚未就绪，请手动打开选定工程并启动设备')
+    rows = console_owners(ports)
+    return {'bundle': str(selected), 'device_ids': {d.get('name'): d.get('id') for d in devices},
+            'topology_sha256': actual_hash, 'generated_topology_sha256': expected_hash,
+            'saved_since_generation': actual_hash != expected_hash, 'manifest_ids_verified': True,
+            'console_owners': rows, 'same_console_process_verified': True,
+            'live_device_id_binding_verified': False,
+            'runtime_identity_status': '运行待核：hardcfg 为缓存资源；活进程到设备 ID 的关联须现场核对',
+            'binding_note': '本机现存 hardcfg 样本未提供可核实的 Console TCP 端口绑定格式'}
+
+
+def console_owners(ports):
+    """核对本机实验 Console 由同一个 eNSP_Client 进程监听。"""
     if sys.platform != 'win32':
         raise ValueError('运行设备检查需要 Windows eNSP；其他平台可运行准备与测试')
     numbers = ','.join(str(int(p)) for p in ports)
@@ -84,13 +96,7 @@ def runtime_guard(stage, ports, bundle=None):
             any(not isinstance(r['PID'], int) or r['PID'] <= 0 or
                 r['Name'].lower().removesuffix('.exe') != 'ensp_client' for r in rows)):
         raise ValueError('Console 进程归属与 eNSP 不符，停止连接')
-    return {'bundle': str(selected), 'device_ids': {d.get('name'): d.get('id') for d in devices},
-            'topology_sha256': actual_hash, 'generated_topology_sha256': expected_hash,
-            'saved_since_generation': actual_hash != expected_hash, 'manifest_ids_verified': True,
-            'console_owners': rows, 'same_console_process_verified': True,
-            'live_device_id_binding_verified': False,
-            'runtime_identity_status': '运行待核：hardcfg 为缓存资源；活进程到设备 ID 的关联须现场核对',
-            'binding_note': '本机现存 hardcfg 样本未提供可核实的 Console TCP 端口绑定格式'}
+    return rows
 
 
 def read_prompt(sock, timeout=20):
