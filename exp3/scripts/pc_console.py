@@ -311,7 +311,7 @@ def parse_ipconfig(text, expected):
             'observed_mask': mask[1] if mask else None, 'observed_gateway': observed_gateway,
             'verified_ip': bool(ip and ip[1] == expected['ip']),
             'verified_mac': bool(mac and clean_mac(mac[1]) == clean_mac(expected['mac'])),
-            'verified_mask': bool(mask and mask[1] == expected['mask'] == '255.255.255.0'),
+            'verified_mask': bool(mask and mask[1] == expected['mask']),
             'verified_gateway': bool(gateway and gateway_ok)}
 
 
@@ -359,7 +359,7 @@ def parse_ping(text, target_ip, requested_count, *, source_ip=None, gateway_ip=N
 
 class PCConsole:
     def __init__(self, process_id, expected_hosts, *, native=None, timeout=25,
-                 local_root=None):
+                 local_root=None, expected_mask='255.255.255.0'):
         if isinstance(process_id, bool) or int(process_id) <= 0:
             raise ValueError('需要 eNSP_Client 的有效 PID')
         self.process_id = int(process_id)
@@ -367,6 +367,7 @@ class PCConsole:
             raise ValueError('命令超时须为 0.05—120 秒')
         self.timeout = timeout
         self.local_root = local_root
+        expected_mask = str(IPv4Address(expected_mask))
         self.hosts = {}
         for name, original in expected_hosts.items():
             if not re.fullmatch(r'PC[1-4]', name):
@@ -377,8 +378,8 @@ class PCConsole:
                 raise ValueError(f'{name} 缺少拓扑中的完整 MAC；不能只按标题识别设备')
             host['gateway'] = str(IPv4Address(host.get('gateway') or '0.0.0.0'))
             host['mask'] = str(IPv4Address(host['mask']))
-            if host['mask'] != '255.255.255.0':
-                raise ValueError('本实验 PC 子网掩码须为 255.255.255.0')
+            if host['mask'] != expected_mask:
+                raise ValueError(f'本实验 PC 子网掩码须为 {expected_mask}')
             self.hosts[name] = host
         if not self.hosts or len({h['ip'] for h in self.hosts.values()}) != len(self.hosts):
             raise ValueError('主机表为空或 IP 重复')
