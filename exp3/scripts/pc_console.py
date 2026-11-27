@@ -36,11 +36,13 @@ def clean_mac(value):
     return re.sub(r'[-:.]', '', str(value)).lower()
 
 
-def local_directory(value=None):
-    path = Path(value) if value is not None else LOCAL / 'pc-records'
-    path = path.resolve()
-    if not path.is_relative_to(LOCAL.resolve()):
-        raise ValueError('PC 原始输出与截图必须位于 exp3/local 内')
+def local_directory(value=None, *, local_root=None):
+    root = Path(local_root).resolve() if local_root is not None else LOCAL.resolve()
+    if local_root is not None and (root.name != 'local' or not root.is_relative_to(ROOT.parent.resolve())):
+        raise ValueError('PC 输出根须为本仓库的实验 local 目录')
+    path = (Path(value) if value is not None else root / 'pc-records').resolve()
+    if not path.is_relative_to(root):
+        raise ValueError(f'PC 原始输出与截图必须位于 {root.parent.name}/local 内')
     path.mkdir(parents=True, exist_ok=True)
     return path
 
@@ -356,13 +358,15 @@ def parse_ping(text, target_ip, requested_count, *, source_ip=None, gateway_ip=N
 
 
 class PCConsole:
-    def __init__(self, process_id, expected_hosts, *, native=None, timeout=25):
+    def __init__(self, process_id, expected_hosts, *, native=None, timeout=25,
+                 local_root=None):
         if isinstance(process_id, bool) or int(process_id) <= 0:
             raise ValueError('需要 eNSP_Client 的有效 PID')
         self.process_id = int(process_id)
         if not 0.05 <= timeout <= 120:
             raise ValueError('命令超时须为 0.05—120 秒')
         self.timeout = timeout
+        self.local_root = local_root
         self.hosts = {}
         for name, original in expected_hosts.items():
             if not re.fullmatch(r'PC[1-4]', name):
@@ -419,7 +423,7 @@ class PCConsole:
         return candidates[0]
 
     def _execute(self, source, command, output_dir=None):
-        directory = local_directory(output_dir)
+        directory = local_directory(output_dir, local_root=self.local_root)
         root, control = self._locate(source)
         before = self.native.text(control)
         if not PROMPT.search(before):
@@ -557,7 +561,7 @@ class PCConsole:
         return result
 
     def ping(self, source, target_ip, count=4, output_dir=None):
-        directory = local_directory(output_dir)
+        directory = local_directory(output_dir, local_root=self.local_root)
         target_ip = str(IPv4Address(target_ip))
         if target_ip not in self.allowed_targets:
             raise ValueError('目标仅允许选定实验的四个 PC IPv4 与网关')
@@ -580,7 +584,7 @@ class PCConsole:
         return result
 
     def clear_arp(self, source, output_dir=None):
-        directory = local_directory(output_dir)
+        directory = local_directory(output_dir, local_root=self.local_root)
         self._preflight(source, directory)
         result = self._execute(source, 'arp -d *', directory)
         result['verified_clear'] = False
