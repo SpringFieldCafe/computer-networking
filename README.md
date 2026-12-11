@@ -8,6 +8,7 @@
 | 实验三 | VLAN 划分、VLAN 间互通、eNSP 工程与证据采集工具 | [实验三](exp3/README.md) |
 | 实验四 | RIPv2 有效路由、断链后的下一跳与 ICMP 转发核对 | [实验四](exp4/scripts/assistant.py) |
 | 实验五 | Telnet、DNS、HTTP、FTP 仿真与同批证据归档 | [实验五](exp5/scripts/assistant.py) |
+| 综合实验 | RIPv2、DNS、WWW 仿真和同批证据复核 | [综合实验](exp-comprehensive/README.md) |
 
 以下命令在仓库根目录运行。
 
