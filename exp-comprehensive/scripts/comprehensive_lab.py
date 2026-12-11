@@ -53,6 +53,10 @@ ROUTER_LABELS = (
 )
 PING_TARGETS = (ENDPOINTS["Client2"][0], ENDPOINTS["Client3"][0], DOMAIN)
 R1_REMOTE_PREFIXES = ("192.168.3.0/24", "192.168.4.0/24")
+RIP_ROUTES = {
+    "R1": dict.fromkeys(R1_REMOTE_PREFIXES, ROUTER_IPS["R2"][ETH0]),
+    "R2": {str(IPv4Interface(ENDPOINTS["Client1"][0] + "/24").network): ROUTER_IPS["R1"][ETH1]},
+}
 
 
 def parameters(name, mac):
@@ -147,6 +151,10 @@ def validate_topology(root):
         raise ValueError("设备之间的连线或端口与课件不符。")
 
 
+def figure_directory(batch):
+    return ROOT / "figure" / batch.name
+
+
 def prepare():
     bundle = LOCAL / "topology" / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     project = bundle / "综合实验-RIP-DNS-HTTP.topo"
@@ -156,6 +164,7 @@ def prepare():
     ET.ElementTree(root).write(project, encoding="utf-8", xml_declaration=True)
     for name in ("config", "www", "downloads", "figure", "records"):
         (bundle / name).mkdir()
+    figure_directory(bundle).mkdir(parents=True, exist_ok=True)
     for name in ROUTER_IPS:
         (bundle / "config" / f"{name}.cfg").write_text("\n".join(router_commands(name)) + "\n", encoding="ascii")
     (bundle / "www" / HTTP_FILE).write_text(
@@ -164,10 +173,33 @@ def prepare():
     return project
 
 
+def observed_rip_routes(table, router):
+    return {
+        prefix: hop for prefix, hop in RIP_ROUTES[router].items()
+        if re.search(
+            rf"(?im)^\s*{re.escape(prefix)}[ \t]+RIP[ \t]+\d+[ \t]+\d+[ \t]+\S+[ \t]+{re.escape(hop)}[ \t]+",
+            table,
+        )
+    }
+
+
 def missing_rip_routes(table):
-    hop = re.escape(ROUTER_IPS["R2"][ETH0])
-    return [prefix for prefix in R1_REMOTE_PREFIXES if not re.search(
-        rf"(?im)^\s*{re.escape(prefix)}[ \t]+RIP[ \t]+\d+[ \t]+\d+[ \t]+\S+[ \t]+{hop}[ \t]+", table)]
+    observed = observed_rip_routes(table, "R1")
+    return [prefix for prefix in R1_REMOTE_PREFIXES if prefix not in observed]
+
+
+def local_project(project=None):
+    directory = LOCAL.resolve()
+    if project is None:
+        choices = sorted((directory / "topology").glob("*/综合实验-RIP-DNS-HTTP.topo"))
+        if not choices:
+            raise ValueError("请先准备综合实验工程。")
+        project = choices[-1]
+    project = project.resolve(strict=True)
+    if project.suffix.lower() != ".topo" or not project.is_file() or not project.is_relative_to(directory):
+        raise ValueError("请选择综合实验 local 目录下的拓扑。")
+    validate_topology(read_topology(project))
+    return project
 
 
 def collect_r1(project):
@@ -203,6 +235,7 @@ def show_plan(project):
     print(f"三台客户端的 DNS 均为 {DNS_IP}。")
     print(f"DNS UDP 53  {DOMAIN} -> {ENDPOINTS['WWW'][0]}")
     print(f"WWW TCP 80  文件根目录 {project.parent / 'www'}")
+    print(f"现场截图目录 {figure_directory(project.parent)}")
     print("R1 执行 display ip routing-table，保存实际输出。")
     for target in PING_TARGETS:
         print(f"Client1 执行 ping {target}")
