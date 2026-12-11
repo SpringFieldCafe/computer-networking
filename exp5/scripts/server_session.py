@@ -145,7 +145,8 @@ class ServerWindow(Win32Native):
                 rows.append((domain, address[0]))
         return rows
 
-    def configure_dns(self, windows):
+    def configure_dns(self, windows, *, entries=None):
+        entries = DNS_ENTRIES if entries is None else entries
         listing = control(windows, "SysListView32", 1011)
         pane = listing.parent
         port = control(windows, "Edit", 1004, pane)
@@ -155,7 +156,7 @@ class ServerWindow(Win32Native):
                 raise RuntimeError("DNS 已在其它端口运行，请先在 DNS 页停止后重试。")
             self.set_text(port, "53")
         rows = self.dns_rows(listing)
-        for domain, expected in DNS_ENTRIES.items():
+        for domain, expected in entries.items():
             addresses = {address for name, address in rows if name == domain}
             if addresses and addresses != {expected}:
                 raise RuntimeError(f"DNS 中 {domain} 已有不同的地址，请在 DNS 页校正后重试。")
