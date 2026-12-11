@@ -9,7 +9,7 @@ from pathlib import Path
 import shutil
 import subprocess
 
-from transport_lab import APP_IP, DOMAIN, FTP_DOMAIN, HTTP_FILE, LOCAL, ROUTER_IP
+from transport_lab import APP_IP, DOMAIN, FTP_DOMAIN, FTP_FILE, HTTP_FILE, LOCAL, ROUTER_IP
 from analyze_capture import AnalysisError, ascii_temporary_directory, integer, parse_export, resolve_tshark
 
 BASIC = ("frame.number", "frame.time_relative", "ip.src", "ip.dst")
@@ -25,7 +25,7 @@ def app_field_names(binary):
     output = subprocess.run([str(binary), "-G", "fields"], capture_output=True, timeout=30, check=True).stdout
     fields = {parts[2] for line in output.decode("utf-8", errors="replace").splitlines()
               if len(parts := line.split("\t")) >= 3 and parts[0] == "F"}
-    selected = {field: field for field in APP_FIELDS}
+    selected = {field: field for field in (*APP_FIELDS, "ftp.request.arg")}
     selected["dns.answer"] = next((field for field in ("dns.a", "dns.resp.addr") if field in fields), None)
     if missing := [field for field, name in selected.items() if name not in fields]:
         raise AnalysisError("当前 TShark 缺少字段 " + ", ".join(missing))
@@ -113,27 +113,42 @@ def telnet_table(packets, selected_stream=None):
                              for n, (phase, row) in enumerate(examples, 1)]
 
 
+def telnet_evidence(packets, selected_stream=None):
+    stream, rows = telnet_table(packets, selected_stream)
+    data = rows[3:]
+    missing = [] if len(data) == 7 else ["Telnet 握手后的 7 个包"]
+    if not any((integer(row["TCP负载字节数"]) or 0) > 0 for row in data):
+        missing.append("Telnet 的 TCP 数据负载")
+    return {"tcp_stream": stream, "data_stage_rows": len(data),
+            "complete": not missing, "missing": missing}, rows
+
+
 def application_evidence(packets):
     observations = []
     clients = {APP_IP["Client"], APP_IP["PC1"]}
     domains = {DOMAIN: APP_IP["WWW"], FTP_DOMAIN: APP_IP["FTP"]}
-    dns_answers = set()
+    pending_dns = {}
     http_requests = defaultdict(deque)
-    ftp_downloads = set()
-    http_ok = ftp_ok = False
+    ftp_downloads = {}
+    dns_pairs, http_pairs, ftp_pairs = [], [], []
 
     for row in packets:
-        src, dst = row["ip.src"], row["ip.dst"]
+        src, dst, frame = row["ip.src"], row["ip.dst"], row["frame.number"]
         label = ""
         name = row["dns.qry.name"].lower().rstrip(".")
-        if name in domains:
+        transaction = row["dns.id"]
+        if name in domains and transaction:
             response = integer(row["dns.flags.response"])
-            if response == 0 and src in clients and dst == APP_IP["DNS"] and row["udp.dstport"] == "53":
+            if (response == 0 and src in clients and dst == APP_IP["DNS"]
+                    and row["udp.dstport"] == "53" and row["udp.srcport"]):
+                pending_dns[(name, transaction, src, row["udp.srcport"])] = frame
                 label = "DNS 查询"
             if response == 1 and src == APP_IP["DNS"] and dst in clients and row["udp.srcport"] == "53":
                 label = "DNS 响应"
-                if domains[name] in row["dns.answer"].split("|"):
-                    dns_answers.add(name)
+                query = pending_dns.pop((name, transaction, dst, row["udp.dstport"]), None)
+                if query is not None and domains[name] in row["dns.answer"].split("|"):
+                    dns_pairs.append({"domain": name, "address": domains[name], "client": dst,
+                                      "query_frame": query, "response_frame": frame})
 
         stream = integer(row["tcp.stream"])
         http_side = direction(row, APP_IP["Client"], APP_IP["WWW"], "80")
@@ -141,38 +156,55 @@ def application_evidence(packets):
             expected_get = (row["http.host"].lower() in (DOMAIN, DOMAIN + ":80")
                             and row["http.request.method"] == "GET"
                             and row["http.request.uri"] in (f"/{HTTP_FILE}", f"http://{DOMAIN}/{HTTP_FILE}"))
-            http_requests[stream].append(expected_get)
+            http_requests[stream].append(frame if expected_get else None)
             if expected_get:
                 label = "HTTP GET"
         if http_side == "response" and row["http.response.code"]:
             label = "HTTP 响应"
             for code in row["http.response.code"].split("|"):
                 if (integer(code) or 0) >= 200 and http_requests[stream]:
-                    requested_page = http_requests[stream].popleft()
-                    http_ok |= requested_page and code == "200"
+                    request = http_requests[stream].popleft()
+                    if request is not None and code == "200":
+                        http_pairs.append({"stream": stream, "request_frame": request, "response_frame": frame})
 
         ftp_side = direction(row, APP_IP["Client"], APP_IP["FTP"], "21")
         if ftp_side == "request" and stream is not None:
-            for command in row["ftp.request.command"].upper().split("|"):
-                if command == "RETR":
-                    ftp_downloads.add(stream)
-                    label = "FTP RETR"
-                elif command in ("LIST", "NLST", "MLSD", "STOR", "APPE"):
-                    ftp_downloads.discard(stream)
+            arguments = row["ftp.request.arg"].split("|")
+            for index, command in enumerate(row["ftp.request.command"].upper().split("|")):
+                if command in ("RETR", "LIST", "NLST", "MLSD", "STOR", "APPE", "ABOR"):
+                    ftp_downloads.pop(stream, None)
+                if command == "RETR" and index < len(arguments):
+                    if arguments[index].strip() in (FTP_FILE, f"/{FTP_FILE}"):
+                        ftp_downloads[stream] = frame
+                        label = "FTP RETR"
         if ftp_side == "response" and row["ftp.response.code"]:
             label = "FTP 响应"
             for code in row["ftp.response.code"].split("|"):
-                if stream in ftp_downloads and (code == "226" or (integer(code) or 0) >= 400):
-                    ftp_ok |= code == "226"
-                    ftp_downloads.discard(stream)
+                if code == "226" or (integer(code) or 0) >= 400:
+                    request = ftp_downloads.pop(stream, None)
+                    if request is not None and code == "226":
+                        ftp_pairs.append({"stream": stream, "file": FTP_FILE, "request_frame": request,
+                                          "response_frame": frame})
 
         if label:
-            # 只导出协议元数据，保留下载请求类型和响应码。
-            observation = {"事件": label, **row}
+            # FTP 参数可能含登录信息。仅保留命令类型、响应码和验证过的文件名。
+            observation = {"事件": label, **{field: row[field] for field in APP_FIELDS}}
             observation["ftp.request.command"] = "RETR" if label == "FTP RETR" else ""
             observations.append(observation)
 
-    return {"dns_answers": sorted(dns_answers), "http_get_200": http_ok, "ftp_retr_226": ftp_ok}, observations
+    return {"dns_answers": sorted({pair["domain"] for pair in dns_pairs}), "dns_pairs": dns_pairs,
+            "http_get_200": bool(http_pairs), "http_pairs": http_pairs,
+            "ftp_retr_226": bool(ftp_pairs), "ftp_pairs": ftp_pairs}, observations
+
+
+def missing_application_evidence(summaries):
+    answers = {name for summary in summaries for name in summary["dns_answers"]}
+    missing = [f"DNS {name} 的请求与正确应答" for name in (DOMAIN, FTP_DOMAIN) if name not in answers]
+    if not any(summary["http_get_200"] for summary in summaries):
+        missing.append(f"HTTP {HTTP_FILE} 的 GET/200")
+    if not any(summary["ftp_retr_226"] for summary in summaries):
+        missing.append(f"FTP {FTP_FILE} 的 RETR/226")
+    return missing
 
 
 def write_csv(path, rows, fields):
@@ -189,6 +221,7 @@ def main():
     parser.add_argument("--stream", type=int, help="Telnet 捕获包含多条连接时指定 tcp.stream")
     parser.add_argument("--absolute", action="store_true", help="TCP 表使用原始序号，默认使用相对序号")
     parser.add_argument("--tshark", help="已有的 tshark.exe 路径")
+    parser.add_argument("--require-complete", action="store_true", help="保存分析结果后，证据缺项时返回非零状态")
     args = parser.parse_args()
     if args.mode == "telnet" and len(args.captures) != 1:
         parser.error("Telnet 分析接受一份 R1–R2 链路抓包")
@@ -201,9 +234,10 @@ def main():
         output = LOCAL / "analysis" / f"{args.mode}-{stamp}"
         if args.mode == "telnet":
             packets = export_rows(binary, args.captures[0], {field: field for field in TELNET_FIELDS}, args.absolute)
-            stream, rows = telnet_table(packets, args.stream)
-            summary = {"input": args.captures[0].name, "tcp_stream": stream,
-                       "sequence_numbers": "absolute" if args.absolute else "relative", "data_stage_rows": len(rows) - 3}
+            summary, rows = telnet_evidence(packets, args.stream)
+            summary.update(input=args.captures[0].name,
+                           sequence_numbers="absolute" if args.absolute else "relative")
+            missing = summary["missing"]
             output.mkdir(parents=True)
             write_csv(output / "telnet-tcp.csv", rows, list(rows[0]))
             print(f"TCP 三次握手齐全，已提取 {len(rows) - 3}/7 个数据阶段包。")
@@ -215,12 +249,15 @@ def main():
                 summaries.append({"capture": path.name, **status})
                 events.extend({"抓包": path.name, **row} for row in rows)
             summary = summaries
+            missing = missing_application_evidence(summaries)
             output.mkdir(parents=True)
             write_csv(output / "applications.csv", events, ("抓包", "事件", *APP_FIELDS))
         (output / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     except (AnalysisError, ValueError, OSError, subprocess.SubprocessError) as exc:
         parser.exit(1, f"抓包分析停止：{exc}\n")
     print(f"分析目录 {output}")
+    if args.require_complete and missing:
+        parser.exit(1, "提交证据待补：" + "；".join(missing) + "\n")
 
 
 if __name__ == "__main__":

@@ -162,6 +162,10 @@ def validate_topology(root):
         raise ValueError("连线、端口或两个独立组网与实验五不符。")
 
 
+def figure_directory(bundle):
+    return ROOT / "figure" / bundle.resolve().name
+
+
 def prepare():
     credentials = read_telnet_credentials(LOCAL / "telnet.json")
     bundle = LOCAL / "topology" / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
@@ -170,8 +174,9 @@ def prepare():
     validate_topology(root)
     bundle.mkdir(parents=True)
     ET.ElementTree(root).write(project, encoding="utf-8", xml_declaration=True)
-    for name in ("config", "www", "ftp", "downloads", "captures", "figure", "records"):
+    for name in ("config", "www", "ftp", "downloads", "captures", "records"):
         (bundle / name).mkdir()
+    figure_directory(bundle).mkdir(parents=True, exist_ok=True)
     r2_config = "R2.cfg" if credentials else "R2.cfg.in"
     for router, filename in (("R1", "R1.cfg"), ("R2", r2_config)):
         commands = router_commands(router, credentials or TELNET_PLACEHOLDERS)
@@ -200,6 +205,7 @@ def show_plan(project):
     print(f"WWW 文件根目录  {project.parent / 'www'}")
     print(f"FTP 文件根目录  {project.parent / 'ftp'}")
     print(f"客户机保存目录  {project.parent / 'downloads'}")
+    print(f"现场截图保存目录  {figure_directory(project.parent)}")
 
 
 def main():
