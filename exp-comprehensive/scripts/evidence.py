@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 import comprehensive_lab as lab
-from station_session import compare_download, parse_station_ping
+from station_session import compare_download, confirmed_http_response, parse_station_ping
 
 
 def read_json(path, empty):
@@ -51,6 +51,13 @@ def verified_pings(package):
         if (snapshot.get("status") != "completed" or snapshot.get("boundary_verified") is not True
                 or snapshot.get("command") != f"ping {target} -c 4 -w 1000" or not raw):
             continue
+        before, after = snapshot.get("before_text"), snapshot.get("after_text")
+        if (not isinstance(before, str) or not isinstance(after, str) or not after.startswith(before)
+                or raw != after[len(before):]):
+            continue
+        transcript = f"=== BEFORE (原文) ===\n{before}\n=== AFTER (原文) ===\n{after}"
+        if raw_file.read_bytes() != transcript.encode("utf-8"):
+            continue
         result = parse_station_ping(raw, target, expected)
         if result["target_verified"] and not result["unknown"]:
             verified[target] = result
@@ -76,7 +83,7 @@ def summarize(project, package):
     )):
         pending.append("WWW 地址、端口与测试文件回读")
     try:
-        http = compare_download(project, read_json(package / "http-result.json", {}))
+        http = compare_download(project, confirmed_http_response(package))
     except (OSError, ValueError) as exc:
         http = {}
         pending.append(str(exc))

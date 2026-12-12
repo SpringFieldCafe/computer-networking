@@ -22,6 +22,9 @@ python exp-comprehensive/scripts/assistant.py finish
 python exp-comprehensive/scripts/assistant.py verify
 ```
 
-`finish` 按字节哈希核对待保存的 HTTP 下载。`verify` 读取同批 Console 原文、Client1 回显、服务器记录和 HTTP 文件，列出仍缺的项目。默认选择最近的记录，可用 `--records` 指定当前工程的批次。分阶段命令 `routers`、`stations` 和 `save-routers` 用于单独采集或保存路由配置。
+`finish` 核对原始 HTTP 200 回显和下载文件的 SHA-256。默认选择最近一份具备完整回显的待核对批次，也可用 `--records` 选择指定批次。
+`verify` 结合 Console 原文和同批文件复核路由、Client1 应答及 Client2 下载，并列出缺项。
+
+RIP 采集中断时，已回读的条目留在本批 `router-results.json`。可运行 `routers` 创建新采集批次，或用 `stations --records <本轮记录目录>` 接续应用部分。两台路由器的启动配置均经回读确认时，`save-routers` 返回成功。
 
 课程原件、报告、现场截图、原始 Console 回显和下载文件保存在本地忽略目录。

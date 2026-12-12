@@ -41,10 +41,20 @@ def new_batch(project):
 
 
 def pending_download(project):
+    latest_issue = None
     for package in saved_batches(project):
-        response = evidence.read_json(package / "http-result.json", {})
-        if response.get("http_200") is True and response.get("verified") is not True:
+        if not (package / "http-result.json").is_file():
+            continue
+        try:
+            response = station_session.confirmed_http_response(package)
+        except (OSError, ValueError) as exc:
+            if latest_issue is None:
+                latest_issue = exc
+            continue
+        if response.get("verified") is not True:
             return evidence.checked_batch(project, package)
+    if latest_issue is not None:
+        raise ValueError(f"没有找到可接续的 HTTP 下载。最近一份记录，{latest_issue}") from latest_issue
     raise ValueError("所选工程没有等待核对的 HTTP 下载记录。")
 
 
